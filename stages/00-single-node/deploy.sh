@@ -1,0 +1,32 @@
+# Stage 0 on cloud VMs. Sourced by `bench/cloud.sh deploy 00-single-node PROFILE`,
+# which provides on/priv/names and expects TARGET to be set.
+#   sqlite:   app-1 runs the app with a local SQLite file (db-1 sits idle)
+#   postgres: app-1 runs the app, db-1 runs Postgres
+profile=$1
+app=$(names app | head -1)
+db=$(names db | head -1)
+
+# Start from a clean slate on every VM this stage uses.
+on "$app" 'docker rm -f app >/dev/null 2>&1; docker volume rm -f sqlite-data >/dev/null 2>&1; true'
+
+case $profile in
+  sqlite)
+    on "$app" 'docker run -d --name app --restart unless-stopped --network host \
+      -e DATABASE_URL=sqlite:/data/catalog.db -e POOL_SIZE=8 \
+      -v sqlite-data:/data scaling-catalog' >/dev/null
+    ;;
+  postgres)
+    log "starting Postgres on $db"
+    on "$db" 'docker rm -f postgres >/dev/null 2>&1; docker volume rm -f pg-data >/dev/null 2>&1
+      docker run -d --name postgres --restart unless-stopped --network host \
+        -e POSTGRES_USER=app -e POSTGRES_PASSWORD=app -e POSTGRES_DB=catalog \
+        -v pg-data:/var/lib/postgresql postgres:19 \
+        -c shared_buffers=1GB -c effective_cache_size=3GB -c max_connections=200' >/dev/null
+    on "$app" "docker run -d --name app --restart unless-stopped --network host \
+      -e DATABASE_URL=postgres://app:app@$(priv "$db"):5432/catalog -e POOL_SIZE=16 \
+      scaling-catalog" >/dev/null
+    ;;
+  *) echo "unknown profile: $profile (sqlite|postgres)" >&2; return 1 ;;
+esac
+
+TARGET="http://$(priv "$app"):8080"

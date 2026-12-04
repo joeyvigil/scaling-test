@@ -16,6 +16,8 @@
 #   LOADGEN_CPU=                    pin oha to these CPUs (taskset), when set
 #   STATS=docker                    sample `docker stats` for containers whose name matches
 #   STATS_FILTER=scaling            (STATS=none turns sampling off)
+#   STATS=ssh STATS_HOSTS="app-1=10.0.1.4 db-1=10.0.1.5"
+#                                   sample `docker stats` on other machines over SSH
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,6 +34,7 @@ CONNECTIONS=${CONNECTIONS:-512}
 LOADGEN_CPU=${LOADGEN_CPU:-}
 STATS=${STATS:-docker}
 STATS_FILTER=${STATS_FILTER:-scaling}
+STATS_HOSTS=${STATS_HOSTS:-}
 
 for bin in oha jq curl python3; do command -v "$bin" >/dev/null || { echo "missing $bin" >&2; exit 1; }; done
 curl -sf "$TARGET/health" >/dev/null || { echo "$TARGET/health is not answering" >&2; exit 1; }
@@ -70,14 +73,24 @@ echo "rate,achieved_rps,p50_ms,p99_ms,p999_ms,error_rate,pass,stats" > "$OUT/ste
 rate=$START capacity=0
 while :; do
   stats_file="$OUT/stats-$rate.txt"; : > "$stats_file"
-  sampler=""
+  samplers=()
+  fmt='{{.Name}} {{.CPUPerc}} {{.MemUsage}}'
   if [[ $STATS == docker ]]; then
     mapfile -t cids < <(docker ps -q --filter "name=$STATS_FILTER")
-    ( while :; do docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' "${cids[@]}" >>"$stats_file" 2>/dev/null || true; done ) &
-    sampler=$!
+    ( while :; do docker stats --no-stream --format "$fmt" "${cids[@]}" >>"$stats_file" 2>/dev/null || true; done ) &
+    samplers+=($!)
+  elif [[ $STATS == ssh ]]; then
+    for h in $STATS_HOSTS; do
+      name=${h%%=*} ip=${h#*=}
+      ( while :; do
+          ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "bench@$ip" \
+            "docker stats --no-stream --format '$name/$fmt'" >>"$stats_file" 2>/dev/null || sleep 1
+        done ) &
+      samplers+=($!)
+    done
   fi
   run_oha "$rate" "$STEP" --output-format json > "$OUT/step-$rate.json" || true
-  [[ -n $sampler ]] && { kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null || true; }
+  for pid in "${samplers[@]}"; do pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; done
 
   # Average CPU per container over the step, e.g. "app:180% postgres:95%".
   stats=$(awk '{c=$2; gsub(/%/,"",c); cpu[$1]+=c; n[$1]++}

@@ -2,3 +2,9 @@ target/
 results/*
 !results/.gitkeep
 bench/data/
+infra/azure/.known_hosts
+infra/azure/.target
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan

@@ -1,0 +1,18 @@
+#cloud-config
+# Every VM gets Docker; the load generator also gets oha and jq.
+package_update: true
+packages:
+  - docker.io
+  - jq
+  - python3
+  - sysstat
+runcmd:
+  - usermod -aG docker bench
+  - systemctl enable --now docker
+%{ if role == "loadgen" ~}
+  - curl -fsSL -o /usr/local/bin/oha https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64
+  - chmod +x /usr/local/bin/oha
+  # Many connections at high rates need more file descriptors and ephemeral ports.
+  - sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+%{ endif ~}
+  - touch /var/lib/cloud/bench-ready

@@ -35,16 +35,40 @@ Databases keep production durability (Postgres `fsync` on; SQLite WAL with
 
 ## Where it runs
 
-Measurements are meant for cloud VMs (Azure), created per session with Terraform and
-destroyed afterward, so the network between app, database and load generator is real.
-Everything is built and debugged locally first, with the same compose files and pinned
-CPUs.
+Measurements run on Azure VMs so the network between load generator, app and database
+is real. Everything is built and debugged locally first (same image, pinned CPUs).
+
+`infra/azure/` (Terraform) creates one private network and the VMs listed in the `vms`
+variable: by default one each of `loadgen`, `app` and `db`, all non-burstable 2-vCPU
+Ubuntu 24.04 machines with Docker. SSH is open only to your IP; the VMs reach each
+other over the private network. A stage scales out by raising a count and re-applying.
+
+```bash
+az login                                        # once per machine
+bench/cloud.sh up                               # create VMs (shows the plan, asks first)
+bench/cloud.sh deploy 00-single-node postgres   # ship the image, start the stage
+bench/cloud.sh bench s00-postgres read          # stepped load from the loadgen VM
+bench/cloud.sh bench s00-postgres write
+bench/cloud.sh down                             # destroy everything: stop paying
+```
+
+Results land in `results/` as with local runs, with per-container CPU from the app and
+database VMs. **Always run `down` at the end of a session**: the VMs cost credit by the
+hour while they exist.
 
 ## Stages
 
 | # | Architecture | Bottleneck found | Capacity (read / write) |
 |---|---|---|---|
 | 0 | one app server + one database (SQLite or Postgres) | – | – |
+
+Local preview of stage 0 (laptop, i5-4300U: app on 2 hyperthreads, Postgres on 1, oha on
+the sibling hyperthread, so not comparable with cloud numbers):
+
+| Stage 0, local | Reads (req/s) | Writes (req/s) | What gave out |
+|---|---|---|---|
+| SQLite | 7,522 | 1,502 | app CPU on reads (91%); writes queue behind SQLite's single writer |
+| Postgres | 2,742 → 5,373 on rerun | 1,073 | unclear: neither app nor Postgres CPU saturated, and Postgres shares a physical core with oha |
 
 ## Running locally
 
@@ -54,4 +78,5 @@ LOADGEN_CPU=3 bench/step.sh s00-postgres read
 LOADGEN_CPU=3 bench/step.sh s00-postgres write
 ```
 
-Requires Docker, [oha](https://github.com/hatoo/oha), `jq`, `curl` and Python 3.
+Requires Docker, [oha](https://github.com/hatoo/oha), `jq`, `curl` and Python 3. Cloud runs also need
+[mise](https://mise.jdx.dev) (pins Terraform via `mise.toml`) and the Azure CLI.

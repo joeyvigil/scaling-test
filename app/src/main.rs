@@ -165,7 +165,12 @@ async fn pg_setup(url: &str, pool_size: usize, seed_rows: i32) -> deadpool_postg
             )
             .await
             .expect("seed");
-        client.batch_execute("ANALYZE products").await.expect("analyze");
+        // Settle the bulk load before any measurement: set hint bits, refresh statistics,
+        // and flush it to disk now rather than in a checkpoint during the first test.
+        client.batch_execute("VACUUM ANALYZE products").await.expect("vacuum");
+        if let Err(e) = client.batch_execute("CHECKPOINT").await {
+            eprintln!("CHECKPOINT skipped (needs superuser or pg_checkpoint): {e}");
+        }
     }
     client.batch_execute("SELECT pg_advisory_unlock(42)").await.expect("unlock");
     pool
@@ -283,7 +288,7 @@ async fn lite_setup(path: &str, pool_size: usize, seed_rows: i32) -> deadpool_sq
                  FROM g",
                 [seed_rows],
             )?;
-            c.execute_batch("ANALYZE")?;
+            c.execute_batch("ANALYZE; PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
         Ok::<_, rusqlite::Error>(())
     })

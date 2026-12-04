@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Drive a stage on Azure VMs created by infra/azure.
+#
+#   bench/cloud.sh up                       create the VMs (terraform apply) and wait for boot
+#   bench/cloud.sh deploy STAGE PROFILE     ship the app image, run stages/STAGE/deploy.sh PROFILE
+#   bench/cloud.sh bench LABEL read|write   run bench/step.sh on the load generator, fetch results
+#   bench/cloud.sh hosts                    list VMs and their IPs
+#   bench/cloud.sh ssh NAME [CMD...]        shell (or command) on a VM, e.g. app-1
+#   bench/cloud.sh down                     destroy everything (terraform destroy)
+#
+# Env: YES=1 skips Terraform's confirmation prompt. Extra env for `bench` (START, STEP,
+# FACTOR, SLO_MS, CONNECTIONS, ...) is passed through to step.sh.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+TF_DIR=infra/azure
+KNOWN_HOSTS=$TF_DIR/.known_hosts
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$ROOT/$KNOWN_HOSTS" -o ConnectTimeout=10 -o ServerAliveInterval=30)
+
+log() { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%T)" "$*"; }
+tf() { mise exec -- terraform -chdir="$TF_DIR" "$@"; }
+
+hosts_json() { tf output -json hosts; }
+# Names of VMs with a role, e.g. `names app` → app-1 app-2
+names() { hosts_json | jq -r --arg r "$1" 'to_entries[] | select(.value.role == $r) | .key' | sort -V; }
+pub()  { hosts_json | jq -r --arg n "$1" '.[$n].public_ip'; }
+priv() { hosts_json | jq -r --arg n "$1" '.[$n].private_ip'; }
+# Run a command on a VM: on NAME CMD...
+on() { local n=$1; shift; ssh "${SSH_OPTS[@]}" "bench@$(pub "$n")" "$@"; }
+
+tf_vars() {
+  local sub ip
+  sub=$(az account show --query id -o tsv) || { echo "run: az login" >&2; exit 1; }
+  ip=$(curl -fsS https://api.ipify.org) || { echo "could not determine your public IP" >&2; exit 1; }
+  echo "-var=subscription_id=$sub" "-var=admin_ssh_cidr=$ip/32"
+}
+
+cmd_up() {
+  # shellcheck disable=SC2046
+  tf init -input=false >/dev/null
+  # shellcheck disable=SC2046
+  tf apply -input=false ${YES:+-auto-approve} $(tf_vars)
+  log "waiting for cloud-init on every VM"
+  for n in $(hosts_json | jq -r 'keys[]'); do
+    until on "$n" true 2>/dev/null; do sleep 5; done
+    on "$n" 'cloud-init status --wait >/dev/null; test -f /var/lib/cloud/bench-ready' && log "$n ready ($(pub "$n") / $(priv "$n"))"
+  done
+}
+
+cmd_down() {
+  # shellcheck disable=SC2046
+  tf destroy -input=false ${YES:+-auto-approve} $(tf_vars)
+  rm -f "$KNOWN_HOSTS"
+}
+
+cmd_hosts() { hosts_json | jq -r 'to_entries[] | "\(.key)\t\(.value.public_ip)\t\(.value.private_ip)"' | sort -V | column -t; }
+
+cmd_deploy() {
+  local stage=${1:?stage, e.g. 00-single-node} profile=${2:?profile, e.g. postgres}
+  local dir="stages/$stage"
+  [[ -f $dir/deploy.sh ]] || { echo "$dir/deploy.sh not found" >&2; exit 1; }
+  log "building app image locally"
+  docker build -q -t scaling-catalog app >/dev/null
+  for n in $(names app); do
+    log "shipping image to $n"
+    docker save scaling-catalog | gzip -1 | on "$n" 'gunzip | docker load -q' >/dev/null
+  done
+  # deploy.sh is sourced so it can use on/priv/names. It should leave the target URL in TARGET.
+  TARGET=""
+  # shellcheck source=/dev/null
+  source "$dir/deploy.sh" "$profile"
+  [[ -n $TARGET ]] || { echo "$dir/deploy.sh did not set TARGET" >&2; exit 1; }
+  log "waiting for $TARGET/health (as seen from the load generator)"
+  local lg; lg=$(names loadgen | head -1)
+  on "$lg" "for i in \$(seq 600); do curl -sf $TARGET/health >/dev/null && exit 0; sleep 1; done; exit 1"
+  echo "$TARGET" > "$TF_DIR/.target"
+  log "deployed $stage/$profile → $TARGET"
+}
+
+cmd_bench() {
+  local label=${1:?label} scenario=${2:-read}
+  local lg target stats_hosts="" passthru=()
+  lg=$(names loadgen | head -1)
+  target=$(cat "$TF_DIR/.target" 2>/dev/null) || { echo "deploy a stage first" >&2; exit 1; }
+  for n in $(hosts_json | jq -r 'to_entries[] | select(.value.role != "loadgen") | .key'); do
+    stats_hosts+="$n=$(priv "$n") "
+  done
+  for v in START FACTOR STEP WARMUP SLO_MS MAX_ERR CONNECTIONS; do
+    [[ -n ${!v:-} ]] && passthru+=("$v=${!v}")
+  done
+  log "syncing bench/ to $lg"
+  tar -cz bench | on "$lg" 'rm -rf ~/scaling && mkdir -p ~/scaling/results && tar -xz -C ~/scaling'
+  # -A forwards your SSH agent so the load generator can sample docker stats on the other VMs.
+  ssh -A "${SSH_OPTS[@]}" "bench@$(pub "$lg")" \
+    "cd ~/scaling && env TARGET=$target STATS=ssh STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'"
+  log "fetching results"
+  on "$lg" 'cd ~/scaling/results && tar -cz .' | tar -xz -C results
+}
+
+cmd_ssh() { local n=${1:?name}; shift; ssh -A "${SSH_OPTS[@]}" "bench@$(pub "$n")" "$@"; }
+
+case ${1:-} in
+  up|down|hosts|deploy|bench|ssh) c=$1; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
