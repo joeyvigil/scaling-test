@@ -28,6 +28,12 @@ variable "ssh_public_key_path" {
 # One entry per VM. Changing a count or size and re-running `terraform apply` is how a
 # stage adds capacity. Sizes are non-burstable on purpose: burstable (B-series) VMs
 # throttle under sustained load and would make the numbers meaningless.
+#
+# The default fits a Free Trial subscription, which allows 4 vCPUs per region and cannot
+# raise that quota: no dedicated load generator, so bench/cloud.sh runs it on app-1,
+# pinned to CPU 1 with the app on CPU 0. With more quota, add
+#   loadgen = { count = 1, size = "Standard_D2als_v7" }
+# and the load generator moves to its own VM, with the app getting both CPUs.
 variable "vms" {
   description = "VM role => { count, size }."
   type = map(object({
@@ -35,8 +41,7 @@ variable "vms" {
     size  = string
   }))
   default = {
-    loadgen = { count = 1, size = "Standard_D2als_v6" }
-    app     = { count = 1, size = "Standard_D2als_v6" }
-    db      = { count = 1, size = "Standard_D2als_v6" }
+    app = { count = 1, size = "Standard_D2als_v7" }
+    db  = { count = 1, size = "Standard_D2als_v7" }
   }
 }

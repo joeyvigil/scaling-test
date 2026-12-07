@@ -10,6 +10,9 @@
 #
 # Env: YES=1 skips Terraform's confirmation prompt. Extra env for `bench` (START, STEP,
 # FACTOR, SLO_MS, CONNECTIONS, ...) is passed through to step.sh.
+#
+# Without a loadgen VM (the Free Trial default), the load generator runs on app-1:
+# oha is pinned to CPU 1 and deploy.sh pins the app to CPU 0 ($APP_CPUSET).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -25,6 +28,9 @@ hosts_json() { tf output -json hosts; }
 names() { hosts_json | jq -r --arg r "$1" 'to_entries[] | select(.value.role == $r) | .key' | sort -V; }
 pub()  { hosts_json | jq -r --arg n "$1" '.[$n].public_ip'; }
 priv() { hosts_json | jq -r --arg n "$1" '.[$n].private_ip'; }
+# The VM that generates load: a loadgen VM if there is one, otherwise app-1 (co-located).
+loadgen() { local n; n=$(names loadgen | head -1); [[ -n $n ]] && echo "$n" || names app | head -1; }
+colocated() { [[ -z $(names loadgen) ]]; }
 # Run a command on a VM: on NAME CMD...
 on() { local n=$1; shift; ssh "${SSH_OPTS[@]}" "bench@$(pub "$n")" "$@"; }
 
@@ -66,12 +72,14 @@ cmd_deploy() {
     docker save scaling-catalog | gzip -1 | on "$n" 'gunzip | docker load -q' >/dev/null
   done
   # deploy.sh is sourced so it can use on/priv/names. It should leave the target URL in TARGET.
-  TARGET=""
+  # APP_CPUSET keeps the app off the load generator's CPU when they share app-1.
+  TARGET="" APP_CPUSET=""
+  if colocated; then APP_CPUSET="--cpuset-cpus=0"; log "no loadgen VM: app pinned to CPU 0, load generator to CPU 1"; fi
   # shellcheck source=/dev/null
   source "$dir/deploy.sh" "$profile"
   [[ -n $TARGET ]] || { echo "$dir/deploy.sh did not set TARGET" >&2; exit 1; }
   log "waiting for $TARGET/health (as seen from the load generator)"
-  local lg; lg=$(names loadgen | head -1)
+  local lg; lg=$(loadgen)
   on "$lg" "for i in \$(seq 600); do curl -sf $TARGET/health >/dev/null && exit 0; sleep 1; done; exit 1"
   echo "$TARGET" > "$TF_DIR/.target"
   log "deployed $stage/$profile → $TARGET"
@@ -80,12 +88,13 @@ cmd_deploy() {
 cmd_bench() {
   local label=${1:?label} scenario=${2:-read}
   local lg target stats_hosts="" passthru=()
-  lg=$(names loadgen | head -1)
+  lg=$(loadgen)
   target=$(cat "$TF_DIR/.target" 2>/dev/null) || { echo "deploy a stage first" >&2; exit 1; }
   for n in $(hosts_json | jq -r 'to_entries[] | select(.value.role != "loadgen") | .key'); do
     stats_hosts+="$n=$(priv "$n") "
   done
-  for v in START FACTOR STEP WARMUP SLO_MS MAX_ERR CONNECTIONS; do
+  colocated && : "${LOADGEN_CPU:=1}"
+  for v in START FACTOR STEP WARMUP SLO_MS MAX_ERR CONNECTIONS LOADGEN_CPU; do
     [[ -n ${!v:-} ]] && passthru+=("$v=${!v}")
   done
   log "syncing bench/ to $lg"

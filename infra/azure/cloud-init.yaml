@@ -1,5 +1,6 @@
 #cloud-config
-# Every VM gets Docker; the load generator also gets oha and jq.
+# Every VM gets Docker and jq; the load generator, and app VMs (which host it when
+# there is no loadgen VM), also get oha.
 package_update: true
 packages:
   - docker.io
@@ -9,7 +10,7 @@ packages:
 runcmd:
   - usermod -aG docker bench
   - systemctl enable --now docker
-%{ if role == "loadgen" ~}
+%{ if role == "loadgen" || role == "app" ~}
   - curl -fsSL -o /usr/local/bin/oha https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64
   - chmod +x /usr/local/bin/oha
   # Many connections at high rates need more file descriptors and ephemeral ports.

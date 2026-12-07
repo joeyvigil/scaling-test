@@ -86,6 +86,8 @@ resource "azurerm_linux_virtual_machine" "vm" {
   admin_username        = "bench"
   network_interface_ids = [azurerm_network_interface.vm[each.key].id]
   custom_data           = base64encode(templatefile("${path.module}/cloud-init.yaml", { role = each.value.role }))
+  # v6/v7 sizes attach disks over NVMe only; the provider defaults to SCSI.
+  disk_controller_type = "NVMe"
 
   admin_ssh_key {
     username   = "bench"

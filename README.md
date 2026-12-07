@@ -39,15 +39,23 @@ Measurements run on Azure VMs so the network between load generator, app and dat
 is real. Everything is built and debugged locally first (same image, pinned CPUs).
 
 `infra/azure/` (Terraform) creates one private network and the VMs listed in the `vms`
-variable: by default one each of `loadgen`, `app` and `db`, all non-burstable 2-vCPU
-Ubuntu 24.04 machines with Docker. SSH is open only to your IP; the VMs reach each
-other over the private network. A stage scales out by raising a count and re-applying.
+variable: by default one `app` and one `db`, both non-burstable 2-vCPU
+(`Standard_D2als_v7`) Ubuntu 24.04 machines with Docker. SSH is open only to your IP;
+the VMs reach each other over the private network. A stage scales out by raising a count
+and re-applying.
+
+The default fits an Azure Free Trial, which caps a region at 4 vCPUs and can't raise it.
+With no `loadgen` VM, the load generator runs on `app-1`, pinned to CPU 1 while the app is
+pinned to CPU 0. App-to-database traffic still crosses the real network and the database
+has its VM to itself, but **app capacity is measured on 1 vCPU**. With more quota, add
+`loadgen = { count = 1, size = "Standard_D2als_v7" }` to `vms`; the scripts then use it
+and give the app both CPUs.
 
 ```bash
 az login                                        # once per machine
 bench/cloud.sh up                               # create VMs (shows the plan, asks first)
 bench/cloud.sh deploy 00-single-node postgres   # ship the image, start the stage
-bench/cloud.sh bench s00-postgres read          # stepped load from the loadgen VM
+bench/cloud.sh bench s00-postgres read          # stepped load from the load generator
 bench/cloud.sh bench s00-postgres write
 bench/cloud.sh down                             # destroy everything: stop paying
 ```
