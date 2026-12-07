@@ -27,7 +27,8 @@ resource "azurerm_subnet" "main" {
 }
 
 # Azure's default rules already allow all traffic inside the virtual network, so the
-# VMs reach each other on any port. From the internet, only SSH from your IP.
+# VMs reach each other on any port. From the internet, only SSH (ports 22 and 443) from
+# your IP.
 resource "azurerm_network_security_group" "nsg" {
   name                = "${var.prefix}-nsg"
   resource_group_name = azurerm_resource_group.rg.name
@@ -40,7 +41,7 @@ resource "azurerm_network_security_group" "nsg" {
     access                     = "Allow"
     protocol                   = "Tcp"
     source_port_range          = "*"
-    destination_port_range     = "22"
+    destination_port_ranges    = ["22", "443"] # sshd listens on both; see cloud-init.yaml
     source_address_prefix      = var.admin_ssh_cidr
     destination_address_prefix = "*"
   }

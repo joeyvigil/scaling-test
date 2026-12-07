@@ -8,7 +8,9 @@
 #   bench/cloud.sh ssh NAME [CMD...]        shell (or command) on a VM, e.g. app-1
 #   bench/cloud.sh down                     destroy everything (terraform destroy)
 #
-# Env: YES=1 skips Terraform's confirmation prompt. Extra env for `bench` (START, STEP,
+# Env: SSH_PORT=22. VMs also accept SSH on 443, for networks where you are allowed to
+# use it but port 22 is blocked.
+# YES=1 skips Terraform's confirmation prompt. Extra env for `bench` (START, STEP,
 # FACTOR, SLO_MS, CONNECTIONS, ...) is passed through to step.sh.
 #
 # Without a loadgen VM (the Free Trial default), the load generator runs on app-1:
@@ -18,7 +20,7 @@ cd "$(dirname "$0")/.."
 ROOT=$PWD
 TF_DIR=infra/azure
 KNOWN_HOSTS=$TF_DIR/.known_hosts
-SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$ROOT/$KNOWN_HOSTS" -o ConnectTimeout=10 -o ServerAliveInterval=30)
+SSH_OPTS=(-p "${SSH_PORT:-22}" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$ROOT/$KNOWN_HOSTS" -o ConnectTimeout=10 -o ServerAliveInterval=30)
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%T)" "$*"; }
 tf() { mise exec -- terraform -chdir="$TF_DIR" "$@"; }
@@ -48,7 +50,11 @@ cmd_up() {
   tf apply -input=false ${YES:+-auto-approve} $(tf_vars)
   log "waiting for cloud-init on every VM"
   for n in $(hosts_json | jq -r 'keys[]'); do
-    until on "$n" true 2>/dev/null; do sleep 5; done
+    local tries=0
+    until on "$n" true 2>/dev/null; do
+      (( ++tries < 60 )) || { echo "$n: no SSH on port ${SSH_PORT:-22} after 5 min (is outbound SSH blocked on this network?)" >&2; exit 1; }
+      sleep 5
+    done
     on "$n" 'cloud-init status --wait >/dev/null; test -f /var/lib/cloud/bench-ready' && log "$n ready ($(pub "$n") / $(priv "$n"))"
   done
 }
