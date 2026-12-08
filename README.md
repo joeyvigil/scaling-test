@@ -119,6 +119,29 @@ commits every order that queued during the previous commit in one transaction (s
 - Next idea: give each worker its own share of the products (route by `product_id`), so
   flushes overlap without batches ever competing for the same rows.
 
+**Stage 1, partitioned workers** (cloud, 2026-12-09; `results/*-s01-part-*`). With
+`BATCH_WORKERS` > 1, each worker owns a share of the products (hash of `product_id`), so
+workers never lock the same rows. This run used a 60 s warm-up, now the default (see below).
+
+| Workers | Capacity | p99 at 3,756 req/s | Disk busy | Main wait |
+|---|---|---|---|---|
+| 1 | 3,756 | 10.7 ms | 72% | `IO:WalSync` 89% |
+| 2 | 3,756 | 13.2 ms | 93% | `IO:WalSync` 57%, `LWLock:WALWrite` 37% |
+| 4 | 3,756 | 14.6 ms | 94% | `LWLock:WALWrite` 62%, `IO:WalSync` 31% |
+
+- Partitioning removed the row-lock waits, but capacity didn't move. More workers mean
+  smaller batches, so the same orders take more flushes: the disk gets busier for nothing.
+  One worker stays the default.
+- All three fail at 5,258 req/s the same way. Median latency stays at 4–6 ms and the 95th
+  percentile at 9–12 ms, but about 2% of requests are spread evenly between 40 and 200 ms,
+  with a maximum of about 200 ms. That looks like a periodic stall of about 200 ms, and
+  because it is identical for every worker count, it is outside the batcher. Suspects: the
+  load generator (1 vCPU on app-1, its CPU not measured), the `docker stats`-over-SSH
+  sampler running on the same VM, or the disk.
+- Warm-up: with the old 15 s warm-up, the first step after a fresh deploy came out 3–5×
+  high (p99 48–76 ms where later steps gave 9–19 ms). The stage 1 run above used it, so its
+  p99s are probably high; with 60 s, 1 worker gives 10.7 ms at 3,756 req/s instead of 19 ms.
+
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
 default `NORMAL`. Each commit waits for the disk, and with 8 connections the waiting writers

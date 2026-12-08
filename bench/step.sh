@@ -10,7 +10,9 @@
 # Env:
 #   TARGET=http://127.0.0.1:18081   base URL of the deployment
 #   START=500 FACTOR=1.4            first rate (req/s) and growth per step
-#   STEP=30s WARMUP=15s             measured time per step, warmup at START
+#   STEP=30s WARMUP=60s             measured time per step, warmup at START (15s wasn't
+#                                   enough after a fresh 1M-row load: the first step's
+#                                   p99 came out 3-5x high)
 #   SLO_MS=50 MAX_ERR=0.01          the latency/error target
 #   CONNECTIONS=512                 oha connection cap (must exceed rate x latency)
 #   LOADGEN_CPU=                    pin oha to these CPUs (taskset), when set
@@ -27,7 +29,7 @@ TARGET=${TARGET:-http://127.0.0.1:18081}
 START=${START:-500}
 FACTOR=${FACTOR:-1.4}
 STEP=${STEP:-30s}
-WARMUP=${WARMUP:-15s}
+WARMUP=${WARMUP:-60s}
 SLO_MS=${SLO_MS:-50}
 MAX_ERR=${MAX_ERR:-0.01}
 CONNECTIONS=${CONNECTIONS:-512}
