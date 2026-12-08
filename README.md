@@ -98,6 +98,15 @@ and `iostat` on db-1; raw data in `results/*-s00-diag-*`):
   after a fresh 1M-row load, so background disk work (likely a checkpoint) is the probable
   cause. Not yet confirmed.
 
+**Tried and reverted, SQLite single writer** (2026-12-09, local A/B on the laptop, old and new
+alternating, two runs each): orders went through a separate 1-connection write pool (queueing
+in the app instead of retrying on `SQLITE_BUSY`), with checkpoints moved to a background task.
+Write capacity was 1,370 / 1,370 req/s against 1,917 / 1,370 for the 8-connection original,
+with higher p99 at every rate and much lower CPU. Serialising whole requests (about 0.6 ms
+each here) cost more than the busy-retry sleeps it removed. The patch isn't kept.
+`SQLITE_SYNC=FULL` (each commit waits for the disk, like Postgres) is kept for comparing the
+two databases at equal durability.
+
 Local preview of stage 0 (laptop, i5-4300U: app on 2 hyperthreads, Postgres on 1, oha on
 the sibling hyperthread, so not comparable with cloud numbers):
 

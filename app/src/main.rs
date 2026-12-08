@@ -6,6 +6,8 @@
 //! GET  /health
 //!
 //! DATABASE_URL picks the backend: `postgres://...` or `sqlite:/path/to/file.db`.
+//! SQLITE_SYNC is `NORMAL` (default: commits survive an app crash, not a power loss) or
+//! `FULL` (every commit waits for the disk, as Postgres does).
 
 use axum::{
     Json, Router,
@@ -238,21 +240,27 @@ async fn lite_order(pool: &deadpool_sqlite::Pool, o: NewOrder) -> Result<Order, 
 
 async fn lite_setup(path: &str, pool_size: usize, seed_rows: i32) -> deadpool_sqlite::Pool {
     use deadpool_sqlite::{Config, Hook, HookError, Runtime};
+    let sync = match env::var("SQLITE_SYNC").unwrap_or_default().to_uppercase().as_str() {
+        "" | "NORMAL" => "NORMAL",
+        "FULL" => "FULL",
+        other => panic!("SQLITE_SYNC must be NORMAL or FULL, got {other}"),
+    };
+    eprintln!("sqlite: synchronous={sync}");
     let pool = Config::new(path)
         .builder(Runtime::Tokio1)
         .expect("sqlite config")
         .max_size(pool_size)
-        .post_create(Hook::async_fn(|conn, _| {
+        .post_create(Hook::async_fn(move |conn, _| {
             Box::pin(async move {
-                conn.interact(|c| {
-                    // WAL + synchronous=NORMAL is the usual production setting: durable across
-                    // app crashes, and readers never block the writer.
-                    c.execute_batch(
+                conn.interact(move |c| {
+                    // WAL: readers never block the writer. synchronous=NORMAL (the default) is
+                    // the usual production setting; see SQLITE_SYNC.
+                    c.execute_batch(&format!(
                         "PRAGMA journal_mode = WAL;
-                         PRAGMA synchronous = NORMAL;
+                         PRAGMA synchronous = {sync};
                          PRAGMA busy_timeout = 5000;
-                         PRAGMA cache_size = -65536;",
-                    )
+                         PRAGMA cache_size = -65536;"
+                    ))
                 })
                 .await
                 .map_err(|e| HookError::message(format!("{e:?}")))?
