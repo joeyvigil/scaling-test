@@ -70,6 +70,7 @@ hour while they exist.
 |---|---|---|---|
 | 0 | one app server + SQLite | reads: app CPU (103% of its 1 vCPU); writes: SQLite's single writer (app CPU only 32%) | 14,426 / 1,917 |
 | 0 | one app server + Postgres (pool 64) | reads: app CPU (its 1 vCPU) once the pool stopped limiting; writes: the db disk, flushing each commit to the write-ahead log | 28,274 / 1,917 |
+| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker) | writes: one batch commits at a time, so each waits for the previous batch's round trips and flush (disk only 32% busy) | (unchanged) / 3,756 |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -97,6 +98,32 @@ and `iostat` on db-1; raw data in `results/*-s00-diag-*`):
   while flush waits dominated, although the earlier pool-16 run passed 1,370. It ran right
   after a fresh 1M-row load, so background disk work (likely a checkpoint) is the probable
   cause. Not yet confirmed.
+
+**Stage 1, batched writes** (cloud, 2026-12-09; raw data in `results/*-s01-*`). A worker
+commits every order that queued during the previous commit in one transaction (see
+`pg_order_batch` in `app/src/main.rs`), so a batch's orders share one WAL flush.
+
+| Writes | Capacity | p99 at 3,756 req/s | Postgres CPU | Waits (share of samples) | Disk |
+|---|---|---|---|---|---|
+| stage 0, unbatched | 1,917 | – (failed at 2,683) | 36% at failure | flush waits, then row locks | ~96% busy |
+| stage 1, 1 worker | **3,756** | 19 ms | 15–17% | `IO:WalSync` 83% | 32% busy, ~290 w/s |
+| stage 1, 4 workers | 3,756 | 45 ms | 23–32% | row locks 49%, flush 45% | 65% busy |
+
+- Batching doubled write capacity, and Postgres does less than half the work per order.
+- With one worker, the disk is no longer the limit (32% busy). The worker is: it waits for
+  each batch's flush before starting the next, so p99 stays flat at about 18 ms until the
+  queue can't drain, between 3,756 and 5,258 req/s.
+- Four workers overlap their flushes (disk 65% busy) but gain nothing. Their batches share
+  the popular products, so they queue on each other's row locks (`Lock:transactionid`,
+  `Lock:tuple`) and latency is worse at every rate. One worker stays the default.
+- Next idea: give each worker its own share of the products (route by `product_id`), so
+  flushes overlap without batches ever competing for the same rows.
+
+**SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
+step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
+default `NORMAL`. Each commit waits for the disk, and with 8 connections the waiting writers
+also sleep in SQLite's busy handler. Where exactly between 0 and 200 req/s it would pass
+wasn't measured. With per-commit durability, SQLite here is about 20× behind Postgres.
 
 **Tried and reverted, SQLite single writer** (2026-12-09, local A/B on the laptop, old and new
 alternating, two runs each): orders went through a separate 1-connection write pool (queueing
