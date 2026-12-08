@@ -10,7 +10,8 @@
 #
 # Env: SSH_PORT=22. VMs also accept SSH on 443, for networks where you are allowed to
 # use it but port 22 is blocked.
-# YES=1 skips Terraform's confirmation prompt. Extra env for `bench` (START, STEP,
+# YES=1 skips Terraform's confirmation prompt. PGWAITS=1 makes `bench` also record
+# Postgres wait events and disk stats on db-1 (bench/pg_waits.sh) into the results. Extra env for `bench` (START, STEP,
 # FACTOR, SLO_MS, CONNECTIONS, ...) is passed through to step.sh.
 #
 # Without a loadgen VM (the Free Trial default), the load generator runs on app-1:
@@ -110,12 +111,24 @@ cmd_bench() {
   for n in $(hosts_json | jq -r 'keys[]'); do
     on "$n" "grep -qxF '$key' ~/.ssh/authorized_keys || echo '$key' >> ~/.ssh/authorized_keys"
   done
+  local db=""
+  if [[ -n ${PGWAITS:-} ]]; then
+    db=$(names db | head -1)
+    log "sampling Postgres waits on $db"
+    on "$db" 'mkdir -p ~/scaling/bench && cat > ~/scaling/bench/pg_waits.sh && chmod +x ~/scaling/bench/pg_waits.sh' < bench/pg_waits.sh
+    on "$db" 'rm -f ~/pgdiag-*; nohup ~/scaling/bench/pg_waits.sh ~/pgdiag >/dev/null 2>&1 & echo $! > ~/pgdiag.pid'
+  fi
   log "syncing bench/ to $lg"
   tar -cz bench | on "$lg" 'rm -rf ~/scaling && mkdir -p ~/scaling/results && tar -xz -C ~/scaling'
   ssh "${SSH_OPTS[@]}" "bench@$(pub "$lg")" \
     "cd ~/scaling && env TARGET=$target STATS=ssh STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'"
   log "fetching results"
   on "$lg" 'cd ~/scaling/results && tar -cz .' | tar -xz -C results
+  if [[ -n $db ]]; then
+    local dir; dir=$(ls -d results/*-"$label-$scenario" | tail -1)
+    on "$db" 'kill $(cat ~/pgdiag.pid) 2>/dev/null; sleep 1; cd ~ && tar -cz pgdiag-*' | tar -xz -C "$dir"
+    log "Postgres waits → $dir/pgdiag-waits.txt, disk → $dir/pgdiag-iostat.txt"
+  fi
 }
 
 cmd_ssh() { local n=${1:?name}; shift; ssh -A "${SSH_OPTS[@]}" "bench@$(pub "$n")" "$@"; }

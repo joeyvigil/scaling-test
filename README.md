@@ -69,20 +69,34 @@ hour while they exist.
 | # | Architecture | Bottleneck found | Capacity (read / write) |
 |---|---|---|---|
 | 0 | one app server + SQLite | reads: app CPU (103% of its 1 vCPU); writes: SQLite's single writer (app CPU only 32%) | 14,426 / 1,917 |
-| 0 | one app server + Postgres | not CPU on either side (Postgres ≤ 48%, app ≤ 53% when it failed); suspects below | 10,305 / 1,370 |
+| 0 | one app server + Postgres (pool 64) | reads: app CPU (its 1 vCPU) once the pool stopped limiting; writes: the db disk, flushing each commit to the write-ahead log | 28,274 / 1,917 |
 
-Stage 0 cloud run, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
+Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
 `docker stats`, where 100% is one core: Postgres has 2 cores, the app has 1.
 
-Postgres gave out before either CPU did, so its bottleneck is still a hypothesis:
+**How the Postgres bottlenecks were found** (`PGWAITS=1`, which records Postgres wait events
+and `iostat` on db-1; raw data in `results/*-s00-diag-*`):
 
-- **Reads** (p99 went from 4.6 ms to 76 ms between 10.3k and 14.4k req/s): most likely
-  the app's 16-connection pool. At 14.4k req/s each query has about 1.1 ms of connection
-  time, including the network round trip to db-1. To test: raise `POOL_SIZE`.
-- **Writes** (p99 went from 21 ms to 115 ms between 1.4k and 1.9k req/s): most likely
-  row-lock contention on the most-ordered products (the stock `UPDATE`) combined with
-  waiting on each commit's flush to disk. To test: `pg_stat_activity` wait events during a step.
+- **Reads were limited by the app's connection pool.** With 16 connections, capacity was
+  10,305 req/s (14,426 on a rerun, at p99 47 ms), and neither CPU was busy. Postgres's
+  active connections were almost all in `Client:ClientRead`, waiting for the app to send
+  the next query. With `POOL_SIZE=64`, capacity rose to **28,274 req/s** (p99 6 ms), with
+  the app at its 1-vCPU limit. Postgres's default pool is now 64. Beyond about 28k req/s, the
+  app and the load generator (1 vCPU each, sharing app-1) both near their limits, so this
+  layout can't push reads meaningfully further.
+- **Writes are limited by the db-1 disk flushing each commit.** In every passing step,
+  commits mostly waited on `LWLock:WALWrite` and `IO:WalSync` (waiting for the write-ahead
+  log to reach the disk), and the disk was about 96% busy at about 900 flushes/s, around
+  1.2 ms each. A bigger pool helped (1,370 → 1,917 req/s) because more commits share each
+  flush. Once flushes fall behind, orders on the most popular products queue behind each
+  other's row locks, which are held until commit: `Lock:transactionid` jumped from under
+  70 to over 1,700 samples at the failing step. Row locks amplify the problem; the disk
+  causes it.
+- One anomaly: the pool-16 write rerun failed at its first step (700 req/s, p99 334 ms)
+  while flush waits dominated, although the earlier pool-16 run passed 1,370. It ran right
+  after a fresh 1M-row load, so background disk work (likely a checkpoint) is the probable
+  cause. Not yet confirmed.
 
 Local preview of stage 0 (laptop, i5-4300U: app on 2 hyperthreads, Postgres on 1, oha on
 the sibling hyperthread, so not comparable with cloud numbers):
