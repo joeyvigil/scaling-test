@@ -7,7 +7,8 @@
 //!
 //! DATABASE_URL picks the backend: `postgres://...` or `sqlite:/path/to/file.db`.
 //! ORDER_BATCH=1 (Postgres only, stage 1) sends orders through the batcher below; BATCH_MAX
-//! (default 512) caps a batch and BATCH_WORKERS (default 1) sets how many commit at once.
+//! (default 512) caps a batch and BATCH_WORKERS (default 1) sets how many commit at once,
+//! each owning a share of the products.
 //! SQLITE_SYNC is `NORMAL` (default: commits survive an app crash, not a power loss) or
 //! `FULL` (every commit waits for the disk, as Postgres does).
 
@@ -19,7 +20,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, env, sync::Arc};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -137,39 +138,55 @@ async fn pg_order(pool: &deadpool_postgres::Pool, o: NewOrder) -> Result<Order, 
 // (up to BATCH_MAX), so a lone order goes straight through and batches grow only under load.
 // A batch costs the same six round trips (BEGIN, lock, ids, update, insert, COMMIT) whatever
 // its size, and the stock UPDATE touches each product once, however many orders it has.
+//
+// With several workers, each owns a share of the products and has its own queue: an order
+// goes to the worker that owns its product. Workers then never lock the same rows, so their
+// commits and flushes overlap. (Workers sharing one queue were tried: their batches all held
+// the popular products and queued on each other's row locks, gaining nothing.)
 
 type OrderReply = oneshot::Sender<Result<Order, ApiError>>;
 
 struct Batcher {
-    queue: mpsc::Sender<(NewOrder, OrderReply)>,
+    /// One queue per worker; queues[i] carries the orders for the products worker i owns.
+    queues: Vec<mpsc::Sender<(NewOrder, OrderReply)>>,
 }
 
 impl Batcher {
     fn start(pool: deadpool_postgres::Pool, workers: usize, max: usize) -> Self {
-        let (queue, rx) = mpsc::channel(65_536);
-        let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..workers {
-            tokio::spawn(batch_worker(pool.clone(), rx.clone(), max));
-        }
-        Batcher { queue }
+        let queues = (0..workers.max(1))
+            .map(|_| {
+                let (queue, rx) = mpsc::channel(65_536 / workers.max(1));
+                tokio::spawn(batch_worker(pool.clone(), rx, max));
+                queue
+            })
+            .collect();
+        Batcher { queues }
+    }
+
+    /// The worker that owns a product. Multiplicative hashing spreads neighbouring ids
+    /// (and so the popular products, wherever they sit) across workers.
+    fn owner(&self, product_id: i32) -> usize {
+        let h = (product_id as u32).wrapping_mul(0x9E37_79B9);
+        ((h as u64 * self.queues.len() as u64) >> 32) as usize
     }
 
     async fn order(&self, o: NewOrder) -> Result<Order, ApiError> {
         let (reply, result) = oneshot::channel();
-        self.queue.send((o, reply)).await.map_err(|_| INTERNAL)?;
+        let queue = &self.queues[self.owner(o.product_id)];
+        queue.send((o, reply)).await.map_err(|_| INTERNAL)?;
         result.await.unwrap_or(Err(INTERNAL))
     }
 }
 
 async fn batch_worker(
     pool: deadpool_postgres::Pool,
-    rx: Arc<Mutex<mpsc::Receiver<(NewOrder, OrderReply)>>>,
+    mut rx: mpsc::Receiver<(NewOrder, OrderReply)>,
     max: usize,
 ) {
     let mut buf = Vec::with_capacity(max);
     loop {
         // Waits for at least one order, then takes every order already queued (up to max).
-        if rx.lock().await.recv_many(&mut buf, max).await == 0 {
+        if rx.recv_many(&mut buf, max).await == 0 {
             return;
         }
         let (orders, replies): (Vec<NewOrder>, Vec<OrderReply>) = buf.drain(..).unzip();
