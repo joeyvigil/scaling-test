@@ -68,7 +68,21 @@ hour while they exist.
 
 | # | Architecture | Bottleneck found | Capacity (read / write) |
 |---|---|---|---|
-| 0 | one app server + one database (SQLite or Postgres) | – | – |
+| 0 | one app server + SQLite | reads: app CPU (103% of its 1 vCPU); writes: SQLite's single writer (app CPU only 32%) | 14,426 / 1,917 |
+| 0 | one app server + Postgres | not CPU on either side (Postgres ≤ 48%, app ≤ 53% when it failed); suspects below | 10,305 / 1,370 |
+
+Stage 0 cloud run, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
+load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
+`docker stats`, where 100% is one core: Postgres has 2 cores, the app has 1.
+
+Postgres gave out before either CPU did, so its bottleneck is still a hypothesis:
+
+- **Reads** (p99 went from 4.6 ms to 76 ms between 10.3k and 14.4k req/s): most likely
+  the app's 16-connection pool. At 14.4k req/s each query has about 1.1 ms of connection
+  time, including the network round trip to db-1. To test: raise `POOL_SIZE`.
+- **Writes** (p99 went from 21 ms to 115 ms between 1.4k and 1.9k req/s): most likely
+  row-lock contention on the most-ordered products (the stock `UPDATE`) combined with
+  waiting on each commit's flush to disk. To test: `pg_stat_activity` wait events during a step.
 
 Local preview of stage 0 (laptop, i5-4300U: app on 2 hyperthreads, Postgres on 1, oha on
 the sibling hyperthread, so not comparable with cloud numbers):

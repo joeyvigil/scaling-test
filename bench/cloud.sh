@@ -103,10 +103,16 @@ cmd_bench() {
   for v in START FACTOR STEP WARMUP SLO_MS MAX_ERR CONNECTIONS LOADGEN_CPU; do
     [[ -n ${!v:-} ]] && passthru+=("$v=${!v}")
   done
+  # The load generator samples CPU on the other VMs over SSH with its own key, so this
+  # doesn't depend on an SSH agent on your machine.
+  local key
+  key=$(on "$lg" 'test -f ~/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519; cat ~/.ssh/id_ed25519.pub')
+  for n in $(hosts_json | jq -r 'keys[]'); do
+    on "$n" "grep -qxF '$key' ~/.ssh/authorized_keys || echo '$key' >> ~/.ssh/authorized_keys"
+  done
   log "syncing bench/ to $lg"
   tar -cz bench | on "$lg" 'rm -rf ~/scaling && mkdir -p ~/scaling/results && tar -xz -C ~/scaling'
-  # -A forwards your SSH agent so the load generator can sample docker stats on the other VMs.
-  ssh -A "${SSH_OPTS[@]}" "bench@$(pub "$lg")" \
+  ssh "${SSH_OPTS[@]}" "bench@$(pub "$lg")" \
     "cd ~/scaling && env TARGET=$target STATS=ssh STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'"
   log "fetching results"
   on "$lg" 'cd ~/scaling/results && tar -cz .' | tar -xz -C results

@@ -90,7 +90,11 @@ while :; do
     done
   fi
   run_oha "$rate" "$STEP" --output-format json > "$OUT/step-$rate.json" || true
-  for pid in "${samplers[@]}"; do pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; done
+  # `|| true`: pkill fails when the sampler is between commands, and set -e would then
+  # end the run and leave the sampler running.
+  for pid in "${samplers[@]}"; do
+    kill "$pid" 2>/dev/null || true; pkill -P "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+  done
 
   # Average CPU per container over the step, e.g. "app:180% postgres:95%".
   stats=$(awk '{c=$2; gsub(/%/,"",c); cpu[$1]+=c; n[$1]++}
