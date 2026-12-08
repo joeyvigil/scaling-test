@@ -26,7 +26,7 @@ services:
     profiles: [postgres]
     environment:
       DATABASE_URL: postgres://app:app@postgres:5432/catalog
-      POOL_SIZE: "16"
+      POOL_SIZE: "64" # 16 limited reads to ~10k req/s on the cloud VMs (see README)
     depends_on: [postgres]
 
   postgres:

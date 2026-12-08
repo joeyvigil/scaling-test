@@ -6,6 +6,8 @@
 //! GET  /health
 //!
 //! DATABASE_URL picks the backend: `postgres://...` or `sqlite:/path/to/file.db`.
+//! ORDER_BATCH=1 (Postgres only, stage 1) sends orders through the batcher below; BATCH_MAX
+//! (default 512) caps a batch and BATCH_WORKERS (default 1) sets how many commit at once.
 //! SQLITE_SYNC is `NORMAL` (default: commits survive an app crash, not a power loss) or
 //! `FULL` (every commit waits for the disk, as Postgres does).
 
@@ -16,7 +18,8 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use std::{env, sync::Arc};
+use std::{collections::HashMap, env, sync::Arc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -27,6 +30,14 @@ const RESERVE_STOCK: &str =
     "UPDATE products SET stock = stock - $2 WHERE id = $1 AND stock >= $2 RETURNING price_cents";
 const INSERT_ORDER: &str =
     "INSERT INTO orders (product_id, quantity, total_cents) VALUES ($1, $2, $3) RETURNING id";
+// Batcher statements. Rows are locked in id order so concurrent batches can't deadlock.
+const BATCH_LOCK: &str =
+    "SELECT id, price_cents, stock FROM products WHERE id = ANY($1) ORDER BY id FOR UPDATE";
+const BATCH_DECREMENT: &str = "UPDATE products p SET stock = p.stock - d.qty
+     FROM unnest($1::int[], $2::bigint[]) AS d(id, qty) WHERE p.id = d.id";
+const BATCH_IDS: &str = "SELECT nextval('orders_id_seq') FROM generate_series(1, $1::int)";
+const BATCH_INSERT: &str = "INSERT INTO orders (id, product_id, quantity, total_cents)
+     SELECT * FROM unnest($1::bigint[], $2::int[], $3::int[], $4::bigint[])";
 // SQLite numbers `$n` parameters by first appearance, so it gets `?n` versions.
 const LITE_SELECT_PRODUCT: &str =
     "SELECT id, name, description, price_cents, stock FROM products WHERE id = ?1";
@@ -69,7 +80,7 @@ fn internal<E: std::fmt::Display>(e: E) -> ApiError {
 }
 
 enum Db {
-    Pg(deadpool_postgres::Pool),
+    Pg(deadpool_postgres::Pool, Option<Batcher>),
     Lite(deadpool_sqlite::Pool),
 }
 
@@ -114,6 +125,143 @@ async fn pg_order(pool: &deadpool_postgres::Pool, o: NewOrder) -> Result<Order, 
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok(Order { id: row.get(0), product_id: o.product_id, quantity: o.quantity, total_cents: total })
+}
+
+// ---------- Postgres order batcher (stage 1) ----------
+//
+// Each order otherwise costs its own transaction, and so its own wait for the write-ahead
+// log to reach the disk: stage 0 showed commits queueing on that flush with the db disk
+// ~96% busy. The batcher commits many orders in one transaction, so they share one flush.
+//
+// Batching is natural: a worker takes whatever queued while its previous batch committed
+// (up to BATCH_MAX), so a lone order goes straight through and batches grow only under load.
+// A batch costs the same six round trips (BEGIN, lock, ids, update, insert, COMMIT) whatever
+// its size, and the stock UPDATE touches each product once, however many orders it has.
+
+type OrderReply = oneshot::Sender<Result<Order, ApiError>>;
+
+struct Batcher {
+    queue: mpsc::Sender<(NewOrder, OrderReply)>,
+}
+
+impl Batcher {
+    fn start(pool: deadpool_postgres::Pool, workers: usize, max: usize) -> Self {
+        let (queue, rx) = mpsc::channel(65_536);
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..workers {
+            tokio::spawn(batch_worker(pool.clone(), rx.clone(), max));
+        }
+        Batcher { queue }
+    }
+
+    async fn order(&self, o: NewOrder) -> Result<Order, ApiError> {
+        let (reply, result) = oneshot::channel();
+        self.queue.send((o, reply)).await.map_err(|_| INTERNAL)?;
+        result.await.unwrap_or(Err(INTERNAL))
+    }
+}
+
+async fn batch_worker(
+    pool: deadpool_postgres::Pool,
+    rx: Arc<Mutex<mpsc::Receiver<(NewOrder, OrderReply)>>>,
+    max: usize,
+) {
+    let mut buf = Vec::with_capacity(max);
+    loop {
+        // Waits for at least one order, then takes every order already queued (up to max).
+        if rx.lock().await.recv_many(&mut buf, max).await == 0 {
+            return;
+        }
+        let (orders, replies): (Vec<NewOrder>, Vec<OrderReply>) = buf.drain(..).unzip();
+        // One retry covers a dropped connection; after that the whole batch fails.
+        let results = match pg_order_batch(&pool, &orders).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("order batch of {} failed, retrying: {e}", orders.len());
+                pg_order_batch(&pool, &orders).await.unwrap_or_else(|e| {
+                    eprintln!("order batch of {} failed: {e}", orders.len());
+                    orders.iter().map(|_| Err(INTERNAL)).collect()
+                })
+            }
+        };
+        for (reply, r) in replies.into_iter().zip(results) {
+            let _ = reply.send(r); // the client may have gone away
+        }
+    }
+}
+
+/// Places a batch of orders in one transaction, with the same per-order outcomes as
+/// `pg_order`: each order is decided in arrival order against the stock left after the
+/// orders before it.
+async fn pg_order_batch(
+    pool: &deadpool_postgres::Pool,
+    orders: &[NewOrder],
+) -> Result<Vec<Result<Order, ApiError>>, String> {
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+
+    let mut ids: Vec<i32> = orders.iter().map(|o| o.product_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let lock = tx.prepare_cached(BATCH_LOCK).await.map_err(|e| e.to_string())?;
+    // product id => (price, stock still available to this batch)
+    let mut stock: HashMap<i32, (i32, i64)> = tx
+        .query(&lock, &[&ids])
+        .await
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|r| (r.get(0), (r.get(1), r.get(2))))
+        .collect();
+
+    let mut taken: HashMap<i32, i64> = HashMap::new();
+    let (mut ins_product, mut ins_qty, mut ins_total) = (Vec::new(), Vec::new(), Vec::new());
+    let mut outcomes: Vec<Result<usize, ApiError>> = Vec::with_capacity(orders.len());
+    for o in orders {
+        outcomes.push(match stock.get_mut(&o.product_id) {
+            None => Err(NOT_FOUND),
+            Some((_, left)) if *left < o.quantity as i64 => Err(NO_STOCK),
+            Some((price, left)) => {
+                *left -= o.quantity as i64;
+                *taken.entry(o.product_id).or_default() += o.quantity as i64;
+                ins_product.push(o.product_id);
+                ins_qty.push(o.quantity);
+                ins_total.push(*price as i64 * o.quantity as i64);
+                Ok(ins_product.len() - 1)
+            }
+        });
+    }
+
+    let mut order_ids: Vec<i64> = Vec::new();
+    if !ins_product.is_empty() {
+        let (dec_ids, dec_qty): (Vec<i32>, Vec<i64>) = taken.into_iter().unzip();
+        let dec = tx.prepare_cached(BATCH_DECREMENT).await.map_err(|e| e.to_string())?;
+        tx.execute(&dec, &[&dec_ids, &dec_qty]).await.map_err(|e| e.to_string())?;
+        let next_ids = tx.prepare_cached(BATCH_IDS).await.map_err(|e| e.to_string())?;
+        order_ids = tx
+            .query(&next_ids, &[&(ins_product.len() as i32)])
+            .await
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let ins = tx.prepare_cached(BATCH_INSERT).await.map_err(|e| e.to_string())?;
+        tx.execute(&ins, &[&order_ids, &ins_product, &ins_qty, &ins_total])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+
+    Ok(outcomes
+        .into_iter()
+        .map(|o| {
+            o.map(|i| Order {
+                id: order_ids[i],
+                product_id: ins_product[i],
+                quantity: ins_qty[i],
+                total_cents: ins_total[i],
+            })
+        })
+        .collect())
 }
 
 async fn pg_setup(url: &str, pool_size: usize, seed_rows: i32) -> deadpool_postgres::Pool {
@@ -310,7 +458,7 @@ async fn lite_setup(path: &str, pool_size: usize, seed_rows: i32) -> deadpool_sq
 
 async fn get_product(State(db): State<AppState>, Path(id): Path<i32>) -> Result<Json<Product>, ApiError> {
     match &*db {
-        Db::Pg(p) => pg_product(p, id).await,
+        Db::Pg(p, _) => pg_product(p, id).await,
         Db::Lite(p) => lite_product(p, id).await,
     }
     .map(Json)
@@ -324,7 +472,8 @@ async fn create_order(
         return Err((StatusCode::BAD_REQUEST, "quantity must be >= 1"));
     }
     match &*db {
-        Db::Pg(p) => pg_order(p, o).await,
+        Db::Pg(_, Some(b)) => b.order(o).await,
+        Db::Pg(p, None) => pg_order(p, o).await,
         Db::Lite(p) => lite_order(p, o).await,
     }
     .map(|order| (StatusCode::CREATED, Json(order)))
@@ -339,7 +488,14 @@ async fn main() {
     let db = if let Some(path) = url.strip_prefix("sqlite:") {
         Db::Lite(lite_setup(path, pool_size, seed_rows).await)
     } else {
-        Db::Pg(pg_setup(&url, pool_size, seed_rows).await)
+        let pool = pg_setup(&url, pool_size, seed_rows).await;
+        let batcher = matches!(env::var("ORDER_BATCH").as_deref(), Ok("1" | "true" | "on")).then(|| {
+            let max: usize = env::var("BATCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+            let workers: usize = env::var("BATCH_WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            eprintln!("orders: batched (up to {max} per batch, {workers} worker(s))");
+            Batcher::start(pool.clone(), workers, max)
+        });
+        Db::Pg(pool, batcher)
     };
 
     let app = Router::new()

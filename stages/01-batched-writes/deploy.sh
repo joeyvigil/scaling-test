@@ -1,0 +1,23 @@
+# Stage 1 on cloud VMs: stage 0's Postgres layout, with orders committed in batches
+# (ORDER_BATCH=1) so many orders share one write-ahead-log flush. Sourced by
+# `bench/cloud.sh deploy 01-batched-writes postgres`, which provides on/priv/names/APP_CPUSET
+# and expects TARGET to be set.
+# Env: POOL_SIZE (default 64), BATCH_MAX (default 512), BATCH_WORKERS (default 1).
+profile=$1
+[[ $profile == postgres ]] || { echo "stage 1 is Postgres only (profile: postgres)" >&2; return 1; }
+app=$(names app | head -1)
+db=$(names db | head -1)
+
+on "$app" 'docker rm -f app >/dev/null 2>&1; docker volume rm -f sqlite-data >/dev/null 2>&1; true'
+log "starting Postgres on $db"
+on "$db" 'docker rm -f postgres >/dev/null 2>&1; docker volume rm -f pg-data >/dev/null 2>&1
+  docker run -d --name postgres --restart unless-stopped --network host \
+    -e POSTGRES_USER=app -e POSTGRES_PASSWORD=app -e POSTGRES_DB=catalog \
+    -v pg-data:/var/lib/postgresql postgres:19 \
+    -c shared_buffers=1GB -c effective_cache_size=3GB -c max_connections=200' >/dev/null
+on "$app" "docker run -d --name app --restart unless-stopped --network host $APP_CPUSET \
+  -e DATABASE_URL=postgres://app:app@$(priv "$db"):5432/catalog -e POOL_SIZE=${POOL_SIZE:-64} \
+  -e ORDER_BATCH=1 -e BATCH_MAX=${BATCH_MAX:-512} -e BATCH_WORKERS=${BATCH_WORKERS:-1} \
+  scaling-catalog" >/dev/null
+
+TARGET="http://$(priv "$app"):8080"
