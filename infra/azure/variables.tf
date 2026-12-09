@@ -45,3 +45,9 @@ variable "vms" {
     db  = { count = 1, size = "Standard_D2als_v7" }
   }
 }
+
+variable "db_data_disk_gb" {
+  description = "Size of each database VM's data disk (Premium SSD, host caching off)."
+  type        = number
+  default     = 64
+}

@@ -13,6 +13,28 @@ write_files:
     content: |
       Port 22
       Port 443
+%{ if role == "db" ~}
+  # Database VMs get a data disk without host caching (see main.tf). Terraform attaches it
+  # after the VM is created, so wait for it, then format it (first boot only) and mount it
+  # at /data, where the stage deploy scripts keep Postgres's data.
+  - path: /usr/local/sbin/mount-data-disk
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      dev=""
+      for i in $(seq 600); do
+        for d in /dev/disk/azure/data/by-lun/0 /dev/nvme0n2; do
+          if [ -b "$d" ]; then dev=$(readlink -f "$d"); break 2; fi
+        done
+        sleep 1
+      done
+      [ -n "$dev" ] || { echo "data disk not found" >&2; exit 1; }
+      blkid "$dev" >/dev/null || mkfs.ext4 -q -L pgdata "$dev"
+      mkdir -p /data
+      grep -q 'LABEL=pgdata' /etc/fstab || echo 'LABEL=pgdata /data ext4 defaults,noatime,nofail 0 2' >> /etc/fstab
+      mountpoint -q /data || mount -o noatime "$dev" /data
+%{ endif ~}
 runcmd:
   - systemctl daemon-reload
   - systemctl restart ssh.socket
@@ -23,5 +45,8 @@ runcmd:
   - chmod +x /usr/local/bin/oha
   # Many connections at high rates need more file descriptors and ephemeral ports.
   - sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+%{ endif ~}
+%{ if role == "db" ~}
+  - /usr/local/sbin/mount-data-disk
 %{ endif ~}
   - touch /var/lib/cloud/bench-ready

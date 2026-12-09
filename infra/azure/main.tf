@@ -108,3 +108,24 @@ resource "azurerm_linux_virtual_machine" "vm" {
     version   = "latest"
   }
 }
+
+# Database VMs keep Postgres's data on their own disk with host caching off. On the OS disk,
+# whose host cache is ReadWrite, write-ahead-log flushes sometimes took 50-170 ms (stage 1
+# diagnostics, README); Azure advises uncached data disks for database logs.
+resource "azurerm_managed_disk" "data" {
+  for_each             = { for k, v in local.instances : k => v if v.role == "db" }
+  name                 = "${var.prefix}-${each.key}-data"
+  resource_group_name  = azurerm_resource_group.rg.name
+  location             = azurerm_resource_group.rg.location
+  storage_account_type = "Premium_LRS"
+  create_option        = "Empty"
+  disk_size_gb         = var.db_data_disk_gb
+}
+
+resource "azurerm_virtual_machine_data_disk_attachment" "data" {
+  for_each           = azurerm_managed_disk.data
+  managed_disk_id    = each.value.id
+  virtual_machine_id = azurerm_linux_virtual_machine.vm[each.key].id
+  lun                = 0
+  caching            = "None"
+}
