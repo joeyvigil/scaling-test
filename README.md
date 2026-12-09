@@ -70,7 +70,7 @@ hour while they exist.
 |---|---|---|---|
 | 0 | one app server + SQLite | reads: app CPU (103% of its 1 vCPU); writes: SQLite's single writer (app CPU only 32%) | 14,426 / 1,917 |
 | 0 | one app server + Postgres (pool 64) | reads: app CPU (its 1 vCPU) once the pool stopped limiting; writes: the db disk, flushing each commit to the write-ahead log | 28,274 / 1,917 |
-| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step fails on ~100 ms commit stalls that recur every ~30.7 s (see stage 2) | 34,692 (same-VM baseline for stage 2) / 6,934 |
+| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step failed on ~100 ms commit stalls every ~30.7 s, since traced to kernel writeback and fixed (see stage 2; capacity not yet re-measured) | 34,692 (same-VM baseline for stage 2) / 6,934 |
 | 2 | stage 1 + an in-memory read cache in the app (`READ_CACHE=1`, 10 s expiry) | reads: 93% served from the cache; at ~70–80k the load generator (sharing app-1) reaches 85–88% of its core, so this layout can't measure much further | **69,773** / (unchanged) |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
@@ -245,7 +245,23 @@ database. Expiry was chosen from local hit rates at 5,000 reads/s: 1 s 44%, 10 s
 blamed on step starts were never about step starts: the 30 s steps lined up with this
 period. The period matches Linux's background writeback of dirty file data (written out
 once ~30 s old), which would put a burst of table writes on the data disk alongside the
-WAL. Hypothesis, not yet tested.
+WAL.
+
+Tested on 2026-12-09 (`results/*-s02-wb-*`): two 180 s holds at 6,000 writes/s on the same
+VMs, first with the kernel's defaults (`vm.dirty_expire_centisecs=3000`,
+`vm.dirty_writeback_centisecs=500`), then writing dirty data after 5 s, checked every 1 s
+(`500` / `100`):
+
+| Write hold, 6,000 req/s | Default writeback (30 s) | 5 s writeback |
+|---|---|---|
+| batches over 50 ms | 7, every ~30.7 s (52–137 ms) | 0 |
+| p99 / p99.9 | 15.3 / 80.7 ms | 12.8 / 21.9 ms |
+| slowest request | 105 ms | 57 ms |
+| seconds with a >15 MB/s disk burst | 4 | 0 |
+
+Confirmed: the stalls were the kernel writing out ~30 s of accumulated table data in one
+burst. Database VMs now get the 5 s settings from cloud-init
+(`/etc/sysctl.d/60-db-writeback.conf`). Write capacity hasn't been re-measured with it yet.
 
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the

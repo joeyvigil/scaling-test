@@ -17,6 +17,13 @@ write_files:
   # Database VMs get a data disk without host caching (see main.tf). Terraform attaches it
   # after the VM is created, so wait for it, then format it (first boot only) and mount it
   # at /data, where the stage deploy scripts keep Postgres's data.
+  # Write dirty file data after 5 s (checked every 1 s) instead of the default 30 s (checked
+  # every 5 s). With the default, a burst of table writes hit the data disk every ~30 s and
+  # commits behind it stalled 50-140 ms; small frequent writes don't (README, stage 2).
+  - path: /etc/sysctl.d/60-db-writeback.conf
+    content: |
+      vm.dirty_expire_centisecs = 500
+      vm.dirty_writeback_centisecs = 100
   - path: /usr/local/sbin/mount-data-disk
     permissions: "0755"
     content: |
@@ -47,6 +54,7 @@ runcmd:
   - sysctl -w net.ipv4.ip_local_port_range="1024 65535"
 %{ endif ~}
 %{ if role == "db" ~}
+  - sysctl -q --load /etc/sysctl.d/60-db-writeback.conf
   - /usr/local/sbin/mount-data-disk
 %{ endif ~}
   - touch /var/lib/cloud/bench-ready
