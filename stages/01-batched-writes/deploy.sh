@@ -6,6 +6,10 @@
 # doesn't stall on creating and zero-filling new 16 MB segments (IO:WalInitSync), as a
 # freshly created database otherwise does every ~10 s at 4,000+ orders/s. A long-running
 # database recycles its segments anyway; 2 GB is a common setting for write-heavy ones.
+# Once the app has seeded the database, ~1 GB of WAL is written and dropped (a throwaway
+# table, then CHECKPOINT), so ~58 segments are ready for reuse, as on a database that has
+# run for a while. Without it the first ~300 MB of benchmark writes still create segments.
+# WAL_WARM=0 skips it.
 # Env: POOL_SIZE (default 64), BATCH_MAX (default 512), BATCH_WORKERS (default 1),
 # DIAG=1 (per-second timing lines in the app log; bench/cloud.sh saves it with the results).
 profile=$1
@@ -27,5 +31,16 @@ on "$app" "docker run -d --name app --restart unless-stopped --network host $APP
   -e ORDER_BATCH=1 -e BATCH_MAX=${BATCH_MAX:-512} -e BATCH_WORKERS=${BATCH_WORKERS:-1} \
   -e DIAG=${DIAG:-0} \
   scaling-catalog" >/dev/null
+
+if [[ ${WAL_WARM:-1} != 0 ]]; then
+  log "waiting for the app to seed the database"
+  on "$app" 'for i in $(seq 900); do curl -sf localhost:8080/health >/dev/null && exit 0; sleep 1; done; exit 1' ||
+    { echo "app never became healthy" >&2; return 1; }
+  log "pre-generating ~1 GB of WAL for reuse"
+  on "$db" "docker exec postgres psql -U app -d catalog -Atq \
+    -c \"CREATE TABLE wal_warm AS SELECT repeat('x', 900) AS pad FROM generate_series(1, 1000000)\" \
+    -c 'DROP TABLE wal_warm' -c 'CHECKPOINT' \
+    -c \"SELECT count(*) || ' WAL segments ready (' || pg_size_pretty(sum(size)) || ')' FROM pg_ls_waldir()\""
+fi
 
 TARGET="http://$(priv "$app"):8080"
