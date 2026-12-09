@@ -9,6 +9,8 @@
 //! ORDER_BATCH=1 (Postgres only, stage 1) sends orders through the batcher below; BATCH_MAX
 //! (default 512) caps a batch and BATCH_WORKERS (default 1) sets how many commit at once,
 //! each owning a share of the products.
+//! READ_CACHE=1 (stage 2) caches product responses in memory: up to CACHE_SIZE products
+//! (default 100000), each for at most CACHE_TTL_MS (default 1000); see `get_product`.
 //! DIAG=1 prints a timing line every second and details of any batch slower than 50 ms
 //! (see `mod diag`).
 //! SQLITE_SYNC is `NORMAL` (default: commits survive an app crash, not a power loss) or
@@ -87,7 +89,13 @@ enum Db {
     Lite(deadpool_sqlite::Pool),
 }
 
-type AppState = Arc<Db>;
+struct App {
+    db: Db,
+    /// Stage 2: product id => the encoded JSON response for GET /products/{id}.
+    cache: Option<moka::future::Cache<i32, axum::body::Bytes>>,
+}
+
+type AppState = Arc<App>;
 
 // ---------- Postgres ----------
 
@@ -495,28 +503,60 @@ async fn lite_setup(path: &str, pool_size: usize, seed_rows: i32) -> deadpool_sq
 
 // ---------- HTTP ----------
 
-async fn get_product(State(db): State<AppState>, Path(id): Path<i32>) -> Result<Json<Product>, ApiError> {
-    match &*db {
+async fn load_product(db: &Db, id: i32) -> Result<Product, ApiError> {
+    match db {
         Db::Pg(p, _) => pg_product(p, id).await,
         Db::Lite(p) => lite_product(p, id).await,
     }
-    .map(Json)
+}
+
+/// With the stage 2 cache, a hit returns the stored JSON without touching the database or
+/// encoding anything; the app's CPU was the read bottleneck. Concurrent misses for the same
+/// product share one database query. Errors (such as an unknown id) aren't cached.
+///
+/// Freshness: a successful order removes its product from the cache (`create_order`), and
+/// every entry expires after CACHE_TTL_MS anyway, which bounds staleness from a read racing
+/// an order or from orders taken by another app server. Orders always check stock in the
+/// database, so a stale read can show old stock but can never oversell.
+async fn get_product(
+    State(app): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], axum::body::Bytes), ApiError> {
+    let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
+    let Some(cache) = &app.cache else {
+        let p = load_product(&app.db, id).await?;
+        return Ok((json, serde_json::to_vec(&p).map_err(internal)?.into()));
+    };
+    diag::READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let body = cache
+        .try_get_with(id, async {
+            diag::CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = load_product(&app.db, id).await?;
+            Ok::<_, ApiError>(axum::body::Bytes::from(serde_json::to_vec(&p).map_err(internal)?))
+        })
+        .await
+        .map_err(|e| *e)?;
+    Ok((json, body))
 }
 
 async fn create_order(
-    State(db): State<AppState>,
+    State(app): State<AppState>,
     Json(o): Json<NewOrder>,
 ) -> Result<(StatusCode, Json<Order>), ApiError> {
     if o.quantity < 1 {
         return Err((StatusCode::BAD_REQUEST, "quantity must be >= 1"));
     }
     let started = std::time::Instant::now();
-    let result = match &*db {
+    let product_id = o.product_id;
+    let result = match &app.db {
         Db::Pg(_, Some(b)) => b.order(o).await,
         Db::Pg(p, None) => pg_order(p, o).await,
         Db::Lite(p) => lite_order(p, o).await,
     };
     diag::order_done(started.elapsed());
+    if let (Ok(_), Some(cache)) = (&result, &app.cache) {
+        cache.invalidate(&product_id).await; // its stock just changed
+    }
     result.map(|order| (StatusCode::CREATED, Json(order)))
 }
 
@@ -529,6 +569,7 @@ async fn create_order(
 // slow counts orders over 50 ms. queue_max: longest wait in a batcher queue. batch_*: one
 // batch, from pickup to replies sent. lag_max: how late a 10 ms timer fired, i.e. how long
 // the async runtime was unable to run tasks. A batch over 50 ms also logs its phases.
+// With the read cache: reads=N cache_hit=P% (share of cached reads served from memory).
 // If clients see stalls that none of these show, the time is spent outside the handler
 // (network, kernel, HTTP layer).
 mod diag {
@@ -544,6 +585,8 @@ mod diag {
     pub static BATCH_MAX_US: AtomicU64 = AtomicU64::new(0);
     pub static BATCH_SIZE_MAX: AtomicU64 = AtomicU64::new(0);
     pub static LAG_MAX_US: AtomicU64 = AtomicU64::new(0);
+    pub static READS: AtomicU64 = AtomicU64::new(0);
+    pub static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
     const SLOW_US: u64 = 50_000;
 
     pub fn max(a: &AtomicU64, d: Duration) {
@@ -615,8 +658,15 @@ mod diag {
             every.tick().await;
             loop {
                 every.tick().await;
+                let reads = READS.swap(0, Relaxed);
+                let misses = CACHE_MISSES.swap(0, Relaxed);
+                let cache = if reads > 0 {
+                    format!(" reads={reads} cache_hit={:.0}%", 100.0 * (reads - misses.min(reads)) as f64 / reads as f64)
+                } else {
+                    String::new()
+                };
                 eprintln!(
-                    "diag {} orders={} slow={} order_max={:.1}ms queue_max={:.1}ms batches={} batch_max={:.1}ms size_max={} lag_max={:.1}ms",
+                    "diag {} orders={} slow={} order_max={:.1}ms queue_max={:.1}ms batches={} batch_max={:.1}ms size_max={} lag_max={:.1}ms{cache}",
                     &clock()[..8],
                     ORDERS.swap(0, Relaxed),
                     SLOW.swap(0, Relaxed),
@@ -654,11 +704,21 @@ async fn main() {
         Db::Pg(pool, batcher)
     };
 
+    let cache = matches!(env::var("READ_CACHE").as_deref(), Ok("1" | "true" | "on")).then(|| {
+        let size: u64 = env::var("CACHE_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+        let ttl: u64 = env::var("CACHE_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        eprintln!("reads: cached (up to {size} products, {ttl} ms each)");
+        moka::future::Cache::builder()
+            .max_capacity(size)
+            .time_to_live(std::time::Duration::from_millis(ttl))
+            .build()
+    });
+
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/products/{id}", get(get_product))
         .route("/orders", post(create_order))
-        .with_state(Arc::new(db));
+        .with_state(Arc::new(App { db, cache }));
 
     let port = env::var("PORT").unwrap_or_else(|_| "8080".into());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();

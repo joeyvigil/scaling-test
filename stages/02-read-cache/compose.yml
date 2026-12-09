@@ -1,0 +1,41 @@
+# Stage 2: stage 1 plus the app's in-memory read cache (READ_CACHE=1).
+#   docker compose up --build -d
+# Same local pinning as stage 0: app on CPUs 0-1, Postgres on CPU 2, CPU 3 for the load
+# generator (LOADGEN_CPU=3 bench/step.sh ...).
+name: scaling-02
+
+services:
+  app:
+    build: ../../app
+    image: scaling-catalog
+    cpuset: "0,1"
+    mem_limit: 1g
+    ports: ["127.0.0.1:${APP_PORT:-18081}:8080"]
+    environment:
+      DATABASE_URL: postgres://app:app@postgres:5432/catalog
+      POOL_SIZE: "64"
+      ORDER_BATCH: "${ORDER_BATCH:-1}"  # 0 = stage 0 behaviour, for A/B runs
+      BATCH_MAX: "${BATCH_MAX:-512}"
+      BATCH_WORKERS: "${BATCH_WORKERS:-1}"
+      DIAG: "${DIAG:-0}"
+      READ_CACHE: "${READ_CACHE:-1}"  # 0 = stage 1 behaviour, for A/B runs
+      CACHE_SIZE: "${CACHE_SIZE:-100000}"
+      CACHE_TTL_MS: "${CACHE_TTL_MS:-1000}"
+      SEED_ROWS: "${SEED_ROWS:-1000000}"
+    depends_on: [postgres]
+
+  postgres:
+    image: postgres:19
+    cpuset: "2"
+    mem_limit: 1g
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: catalog
+    # Default durability (fsync on): writes really hit the disk, as in production.
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=200",
+              "-c", "min_wal_size=2GB", "-c", "max_wal_size=4GB"]  # see deploy.sh
+    volumes: [pg-data:/var/lib/postgresql]
+
+volumes:
+  pg-data:
