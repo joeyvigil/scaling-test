@@ -163,6 +163,22 @@ Every run also records the load generator's core.
   write. So the stall is most likely before orders reach Postgres (the app's queue, pool or
   runtime, or the network). This is unconfirmed: Postgres was sampled every 0.5 s.
 
+**The stall located** (cloud, 2026-12-09; `results/*-s01-diag-*`, app log in
+`app-app-1.log`). With `DIAG=1` the app logs per-second timings and the phases of any batch
+over 50 ms. This VM pair failed already at 3,000 req/s (p99 88 ms, max 255 ms).
+
+- The app sees the same stalls as the load generator (its slowest order at 15:41:31 took
+  255 ms, the client's maximum), so nothing is lost in the network or HTTP layer.
+- The app is never starved: the async runtime's timer lag stayed at 2–4 ms.
+- In every slow batch, the commit is the slow phase: 94% of the time on average. The worst
+  batch took 171 ms, 167 ms of it in `COMMIT`; every other phase (pool, begin, lock, update,
+  ids, insert) took ~0.8 ms, about one network round trip. Postgres was in `IO:WalSync`,
+  and some seconds averaged 20–52 ms per disk write against ~1.2 ms normally.
+- So the stall is the write-ahead-log flush on db-1. Likely cause: Postgres keeps its data
+  on the VM's OS disk, which has Azure host caching set to `ReadWrite`
+  (`infra/azure/main.tf`); a flush must then push through the host cache, and Azure advises
+  a separate data disk without host caching for database logs. Not yet tested.
+
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
 default `NORMAL`. Each commit waits for the disk, and with 8 connections the waiting writers
