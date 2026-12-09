@@ -11,6 +11,9 @@
 //! each owning a share of the products.
 //! READ_CACHE=1 (stage 2) caches product responses in memory: up to CACHE_SIZE products
 //! (default 100000), each for at most CACHE_TTL_MS (default 10000); see `get_product`.
+//! ASYNC_ORDERS=1 (Postgres only, stage 3) answers POST /orders with 202 and a request id
+//! once the request is durably queued; a background processor places it later, and
+//! GET /orders/{request_id} reports pending, placed or failed. See `pg_accept_batch`.
 //! DIAG=1 prints a timing line every second and details of any batch slower than 50 ms
 //! (see `mod diag`).
 //! SQLITE_SYNC is `NORMAL` (default: commits survive an app crash, not a power loss) or
@@ -43,6 +46,17 @@ const BATCH_DECREMENT: &str = "UPDATE products p SET stock = p.stock - d.qty
 const BATCH_IDS: &str = "SELECT nextval('orders_id_seq') FROM generate_series(1, $1::int)";
 const BATCH_INSERT: &str = "INSERT INTO orders (id, product_id, quantity, total_cents)
      SELECT * FROM unnest($1::bigint[], $2::int[], $3::int[], $4::bigint[])";
+// Stage 3: the durable order queue.
+const REQUEST_IDS: &str = "SELECT nextval('order_requests_id_seq') FROM generate_series(1, $1::int)";
+const REQUEST_INSERT: &str = "INSERT INTO order_requests (id, product_id, quantity)
+     SELECT * FROM unnest($1::bigint[], $2::int[], $3::int[])";
+const REQUEST_CLAIM: &str = "SELECT id, product_id, quantity FROM order_requests
+     WHERE status = 0 ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED";
+const REQUEST_FINISH: &str = "UPDATE order_requests r
+     SET status = u.status, order_id = u.order_id, error = u.error, done_at = clock_timestamp()
+     FROM unnest($1::bigint[], $2::smallint[], $3::bigint[], $4::text[]) AS u(id, status, order_id, error)
+     WHERE r.id = u.id";
+const REQUEST_GET: &str = "SELECT status, order_id, error FROM order_requests WHERE id = $1";
 // SQLite numbers `$n` parameters by first appearance, so it gets `?n` versions.
 const LITE_SELECT_PRODUCT: &str =
     "SELECT id, name, description, price_cents, stock FROM products WHERE id = ?1";
@@ -85,7 +99,8 @@ fn internal<E: std::fmt::Display>(e: E) -> ApiError {
 }
 
 enum Db {
-    Pg(deadpool_postgres::Pool, Option<Batcher>),
+    /// pool, the stage 1 order batcher, the stage 3 request acceptor
+    Pg(deadpool_postgres::Pool, Option<Batcher<Order>>, Option<Batcher<i64>>),
     Lite(deadpool_sqlite::Pool),
 }
 
@@ -154,20 +169,27 @@ async fn pg_order(pool: &deadpool_postgres::Pool, o: NewOrder) -> Result<Order, 
 // commits and flushes overlap. (Workers sharing one queue were tried: their batches all held
 // the popular products and queued on each other's row locks, gaining nothing.)
 
-type OrderReply = oneshot::Sender<Result<Order, ApiError>>;
-type Queued = (NewOrder, OrderReply, std::time::Instant);
+// The batcher is generic over what a batch produces: placed orders (stage 1) or queued
+// request ids (stage 3). `run` turns one batch of orders into one result per order.
+type BatchResult<T> = Result<Vec<Result<T, ApiError>>, String>;
+type BatchFn<T> = Arc<
+    dyn Fn(deadpool_postgres::Pool, Arc<Vec<NewOrder>>) -> std::pin::Pin<Box<dyn std::future::Future<Output = BatchResult<T>> + Send>>
+        + Send
+        + Sync,
+>;
+type Queued<T> = (NewOrder, oneshot::Sender<Result<T, ApiError>>, std::time::Instant);
 
-struct Batcher {
+struct Batcher<T> {
     /// One queue per worker; queues[i] carries the orders for the products worker i owns.
-    queues: Vec<mpsc::Sender<Queued>>,
+    queues: Vec<mpsc::Sender<Queued<T>>>,
 }
 
-impl Batcher {
-    fn start(pool: deadpool_postgres::Pool, workers: usize, max: usize) -> Self {
+impl<T: Send + 'static> Batcher<T> {
+    fn start(pool: deadpool_postgres::Pool, workers: usize, max: usize, run: BatchFn<T>) -> Self {
         let queues = (0..workers.max(1))
             .map(|_| {
                 let (queue, rx) = mpsc::channel(65_536 / workers.max(1));
-                tokio::spawn(batch_worker(pool.clone(), rx, max));
+                tokio::spawn(batch_worker(pool.clone(), rx, max, run.clone()));
                 queue
             })
             .collect();
@@ -181,7 +203,7 @@ impl Batcher {
         ((h as u64 * self.queues.len() as u64) >> 32) as usize
     }
 
-    async fn order(&self, o: NewOrder) -> Result<Order, ApiError> {
+    async fn submit(&self, o: NewOrder) -> Result<T, ApiError> {
         let (reply, result) = oneshot::channel();
         let queue = &self.queues[self.owner(o.product_id)];
         queue.send((o, reply, std::time::Instant::now())).await.map_err(|_| INTERNAL)?;
@@ -189,10 +211,11 @@ impl Batcher {
     }
 }
 
-async fn batch_worker(
+async fn batch_worker<T: Send + 'static>(
     pool: deadpool_postgres::Pool,
-    mut rx: mpsc::Receiver<Queued>,
+    mut rx: mpsc::Receiver<Queued<T>>,
     max: usize,
+    run: BatchFn<T>,
 ) {
     let mut buf = Vec::with_capacity(max);
     loop {
@@ -208,13 +231,14 @@ async fn batch_worker(
             orders.push(o);
             replies.push(reply);
         }
+        let orders = Arc::new(orders);
         // One retry covers a dropped connection; after that the whole batch fails.
-        let results = match pg_order_batch(&pool, &orders).await {
+        let results = match run(pool.clone(), orders.clone()).await {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("order batch of {} failed, retrying: {e}", orders.len());
-                pg_order_batch(&pool, &orders).await.unwrap_or_else(|e| {
-                    eprintln!("order batch of {} failed: {e}", orders.len());
+                eprintln!("batch of {} failed, retrying: {e}", orders.len());
+                run(pool.clone(), orders.clone()).await.unwrap_or_else(|e| {
+                    eprintln!("batch of {} failed: {e}", orders.len());
                     orders.iter().map(|_| Err(INTERNAL)).collect()
                 })
             }
@@ -231,16 +255,26 @@ async fn batch_worker(
 /// Places a batch of orders in one transaction, with the same per-order outcomes as
 /// `pg_order`: each order is decided in arrival order against the stock left after the
 /// orders before it.
-async fn pg_order_batch(
-    pool: &deadpool_postgres::Pool,
-    orders: &[NewOrder],
-) -> Result<Vec<Result<Order, ApiError>>, String> {
+async fn pg_order_batch(pool: &deadpool_postgres::Pool, orders: &[NewOrder]) -> BatchResult<Order> {
     let mut t = diag::Phases::new();
     let mut client = pool.get().await.map_err(|e| e.to_string())?;
     t.mark("pool");
     let tx = client.transaction().await.map_err(|e| e.to_string())?;
     t.mark("begin");
+    let placed = place_in_tx(&tx, orders, &mut t).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    t.mark("commit");
+    t.report_if_slow(orders.len());
+    Ok(placed)
+}
 
+/// The body of a batch, inside the caller's transaction: lock the products in id order,
+/// decide each order, decrement stock once per product, insert the placed orders.
+async fn place_in_tx(
+    tx: &deadpool_postgres::Transaction<'_>,
+    orders: &[NewOrder],
+    t: &mut diag::Phases,
+) -> BatchResult<Order> {
     let mut ids: Vec<i32> = orders.iter().map(|o| o.product_id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -294,9 +328,6 @@ async fn pg_order_batch(
             .map_err(|e| e.to_string())?;
         t.mark("insert");
     }
-    tx.commit().await.map_err(|e| e.to_string())?;
-    t.mark("commit");
-    t.report_if_slow(orders.len());
 
     Ok(outcomes
         .into_iter()
@@ -309,6 +340,123 @@ async fn pg_order_batch(
             })
         })
         .collect())
+}
+
+// ---------- Asynchronous orders (stage 3) ----------
+//
+// POST /orders only queues the request: a batch of requests is one INSERT into
+// order_requests (one round trip plus one WAL flush, against a placed batch's six round
+// trips), and each client gets 202 with its request id once that commit is durable.
+// Processors claim pending requests in id order (FOR UPDATE SKIP LOCKED), place them with
+// the stage 1 batch logic, and mark each placed or failed, all in one transaction, so a
+// request is processed exactly once even if the app dies midway. The cost: 202 means
+// "queued", not "placed"; a request can still fail (unknown product, no stock), and
+// clients learn the outcome from GET /orders/{request_id}.
+
+async fn pg_accept_batch(pool: &deadpool_postgres::Pool, orders: &[NewOrder]) -> BatchResult<i64> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let next = client.prepare_cached(REQUEST_IDS).await.map_err(|e| e.to_string())?;
+    let ids: Vec<i64> = client
+        .query(&next, &[&(orders.len() as i32)])
+        .await
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let products: Vec<i32> = orders.iter().map(|o| o.product_id).collect();
+    let qtys: Vec<i32> = orders.iter().map(|o| o.quantity).collect();
+    let ins = client.prepare_cached(REQUEST_INSERT).await.map_err(|e| e.to_string())?;
+    // One statement, so one transaction: durable when this returns.
+    client.execute(&ins, &[&ids, &products, &qtys]).await.map_err(|e| e.to_string())?;
+    Ok(ids.into_iter().map(Ok).collect())
+}
+
+/// Claims up to `max` pending requests and settles them in one transaction. Returns how
+/// many it settled (0: the queue was empty).
+async fn process_requests(
+    pool: &deadpool_postgres::Pool,
+    max: i64,
+    cache: &Option<moka::future::Cache<i32, axum::body::Bytes>>,
+) -> Result<usize, String> {
+    let mut t = diag::Phases::new();
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let claim = tx.prepare_cached(REQUEST_CLAIM).await.map_err(|e| e.to_string())?;
+    let rows = tx.query(&claim, &[&max]).await.map_err(|e| e.to_string())?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    t.mark("claim");
+    let req_ids: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
+    let orders: Vec<NewOrder> =
+        rows.iter().map(|r| NewOrder { product_id: r.get(1), quantity: r.get(2) }).collect();
+    let placed = place_in_tx(&tx, &orders, &mut t).await?;
+
+    let mut status: Vec<i16> = Vec::with_capacity(placed.len());
+    let mut order_id: Vec<Option<i64>> = Vec::with_capacity(placed.len());
+    let mut error: Vec<Option<String>> = Vec::with_capacity(placed.len());
+    for r in &placed {
+        match r {
+            Ok(o) => {
+                status.push(1);
+                order_id.push(Some(o.id));
+                error.push(None);
+            }
+            Err((_, msg)) => {
+                status.push(2);
+                order_id.push(None);
+                error.push(Some(msg.to_string()));
+            }
+        }
+    }
+    let finish = tx.prepare_cached(REQUEST_FINISH).await.map_err(|e| e.to_string())?;
+    tx.execute(&finish, &[&req_ids, &status, &order_id, &error]).await.map_err(|e| e.to_string())?;
+    t.mark("finish");
+    tx.commit().await.map_err(|e| e.to_string())?;
+    t.mark("commit");
+    t.report_if_slow(orders.len());
+    if let Some(cache) = cache {
+        for o in placed.iter().flatten() {
+            cache.invalidate(&o.product_id).await; // its stock just changed
+        }
+    }
+    diag::PROCESSED.fetch_add(orders.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(orders.len())
+}
+
+async fn request_processor(
+    pool: deadpool_postgres::Pool,
+    max: i64,
+    cache: Option<moka::future::Cache<i32, axum::body::Bytes>>,
+) {
+    loop {
+        match process_requests(&pool, max, &cache).await {
+            Ok(0) => tokio::time::sleep(std::time::Duration::from_millis(2)).await,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("processing order requests failed: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn get_order_request(
+    State(app): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Db::Pg(pool, _, Some(_)) = &app.db else { return Err(NOT_FOUND) };
+    let client = pool.get().await.map_err(internal)?;
+    let stmt = client.prepare_cached(REQUEST_GET).await.map_err(internal)?;
+    let row = client.query_opt(&stmt, &[&id]).await.map_err(internal)?.ok_or(NOT_FOUND)?;
+    let status = match row.get::<_, i16>(0) {
+        0 => "pending",
+        1 => "placed",
+        _ => "failed",
+    };
+    let order_id: Option<i64> = row.get(1);
+    let error: Option<String> = row.get(2);
+    Ok(Json(serde_json::json!({ "request_id": id, "status": status, "order_id": order_id, "error": error })))
 }
 
 async fn pg_setup(url: &str, pool_size: usize, seed_rows: i32) -> deadpool_postgres::Pool {
@@ -346,7 +494,19 @@ async fn pg_setup(url: &str, pool_size: usize, seed_rows: i32) -> deadpool_postg
                  product_id  integer     NOT NULL,
                  quantity    integer     NOT NULL,
                  total_cents bigint      NOT NULL,
-                 created_at  timestamptz NOT NULL DEFAULT now());",
+                 created_at  timestamptz NOT NULL DEFAULT now());
+             -- Stage 3: requests queued by POST /orders when ASYNC_ORDERS=1.
+             -- status: 0 pending, 1 placed, 2 failed.
+             CREATE TABLE IF NOT EXISTS order_requests (
+                 id          bigserial   PRIMARY KEY,
+                 product_id  integer     NOT NULL,
+                 quantity    integer     NOT NULL,
+                 status      smallint    NOT NULL DEFAULT 0,
+                 order_id    bigint,
+                 error       text,
+                 created_at  timestamptz NOT NULL DEFAULT clock_timestamp(),
+                 done_at     timestamptz);
+             CREATE INDEX IF NOT EXISTS order_requests_pending ON order_requests (id) WHERE status = 0;",
         )
         .await
         .expect("schema");
@@ -505,7 +665,7 @@ async fn lite_setup(path: &str, pool_size: usize, seed_rows: i32) -> deadpool_sq
 
 async fn load_product(db: &Db, id: i32) -> Result<Product, ApiError> {
     match db {
-        Db::Pg(p, _) => pg_product(p, id).await,
+        Db::Pg(p, _, _) => pg_product(p, id).await,
         Db::Lite(p) => lite_product(p, id).await,
     }
 }
@@ -542,22 +702,30 @@ async fn get_product(
 async fn create_order(
     State(app): State<AppState>,
     Json(o): Json<NewOrder>,
-) -> Result<(StatusCode, Json<Order>), ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
     if o.quantity < 1 {
         return Err((StatusCode::BAD_REQUEST, "quantity must be >= 1"));
     }
     let started = std::time::Instant::now();
+    // Stage 3: queue it and answer 202; the processor places it (and updates the cache).
+    if let Db::Pg(_, _, Some(acceptor)) = &app.db {
+        let id = acceptor.submit(o).await;
+        diag::order_done(started.elapsed());
+        let body = serde_json::json!({ "request_id": id?, "status": "pending" });
+        return Ok((StatusCode::ACCEPTED, Json(body)).into_response());
+    }
     let product_id = o.product_id;
     let result = match &app.db {
-        Db::Pg(_, Some(b)) => b.order(o).await,
-        Db::Pg(p, None) => pg_order(p, o).await,
+        Db::Pg(_, Some(b), _) => b.submit(o).await,
+        Db::Pg(p, None, _) => pg_order(p, o).await,
         Db::Lite(p) => lite_order(p, o).await,
     };
     diag::order_done(started.elapsed());
     if let (Ok(_), Some(cache)) = (&result, &app.cache) {
         cache.invalidate(&product_id).await; // its stock just changed
     }
-    result.map(|order| (StatusCode::CREATED, Json(order)))
+    result.map(|order| (StatusCode::CREATED, Json(order)).into_response())
 }
 
 // ---------- Diagnostics (DIAG=1) ----------
@@ -586,6 +754,7 @@ mod diag {
     pub static BATCH_SIZE_MAX: AtomicU64 = AtomicU64::new(0);
     pub static LAG_MAX_US: AtomicU64 = AtomicU64::new(0);
     pub static READS: AtomicU64 = AtomicU64::new(0);
+    pub static PROCESSED: AtomicU64 = AtomicU64::new(0);
     pub static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
     const SLOW_US: u64 = 50_000;
 
@@ -658,12 +827,14 @@ mod diag {
             every.tick().await;
             loop {
                 every.tick().await;
+                let processed = PROCESSED.swap(0, Relaxed);
+                let cache = if processed > 0 { format!(" processed={processed}") } else { String::new() };
                 let reads = READS.swap(0, Relaxed);
                 let misses = CACHE_MISSES.swap(0, Relaxed);
                 let cache = if reads > 0 {
-                    format!(" reads={reads} cache_hit={:.0}%", 100.0 * (reads - misses.min(reads)) as f64 / reads as f64)
+                    format!("{cache} reads={reads} cache_hit={:.0}%", 100.0 * (reads - misses.min(reads)) as f64 / reads as f64)
                 } else {
-                    String::new()
+                    cache
                 };
                 eprintln!(
                     "diag {} orders={} slow={} order_max={:.1}ms queue_max={:.1}ms batches={} batch_max={:.1}ms size_max={} lag_max={:.1}ms{cache}",
@@ -691,19 +862,6 @@ async fn main() {
     if matches!(env::var("DIAG").as_deref(), Ok("1" | "true" | "on")) {
         diag::start();
     }
-    let db = if let Some(path) = url.strip_prefix("sqlite:") {
-        Db::Lite(lite_setup(path, pool_size, seed_rows).await)
-    } else {
-        let pool = pg_setup(&url, pool_size, seed_rows).await;
-        let batcher = matches!(env::var("ORDER_BATCH").as_deref(), Ok("1" | "true" | "on")).then(|| {
-            let max: usize = env::var("BATCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
-            let workers: usize = env::var("BATCH_WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-            eprintln!("orders: batched (up to {max} per batch, {workers} worker(s))");
-            Batcher::start(pool.clone(), workers, max)
-        });
-        Db::Pg(pool, batcher)
-    };
-
     let cache = matches!(env::var("READ_CACHE").as_deref(), Ok("1" | "true" | "on")).then(|| {
         let size: u64 = env::var("CACHE_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
         let ttl: u64 = env::var("CACHE_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
@@ -714,10 +872,35 @@ async fn main() {
             .build()
     });
 
+    let db = if let Some(path) = url.strip_prefix("sqlite:") {
+        Db::Lite(lite_setup(path, pool_size, seed_rows).await)
+    } else {
+        let pool = pg_setup(&url, pool_size, seed_rows).await;
+        let batcher = matches!(env::var("ORDER_BATCH").as_deref(), Ok("1" | "true" | "on")).then(|| {
+            let max: usize = env::var("BATCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+            let workers: usize = env::var("BATCH_WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            eprintln!("orders: batched (up to {max} per batch, {workers} worker(s))");
+            let run: BatchFn<Order> = Arc::new(|pool, orders| Box::pin(async move { pg_order_batch(&pool, &orders).await }));
+            Batcher::start(pool.clone(), workers, max, run)
+        });
+        let acceptor = matches!(env::var("ASYNC_ORDERS").as_deref(), Ok("1" | "true" | "on")).then(|| {
+            let max: usize = env::var("BATCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+            let processors: usize = env::var("PROCESSORS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            eprintln!("orders: asynchronous (requests queued in batches of up to {max}, {processors} processor(s))");
+            for _ in 0..processors.max(1) {
+                tokio::spawn(request_processor(pool.clone(), max as i64, cache.clone()));
+            }
+            let run: BatchFn<i64> = Arc::new(|pool, orders| Box::pin(async move { pg_accept_batch(&pool, &orders).await }));
+            Batcher::start(pool.clone(), 1, max, run)
+        });
+        Db::Pg(pool, batcher, acceptor)
+    };
+
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/products/{id}", get(get_product))
         .route("/orders", post(create_order))
+        .route("/orders/{request_id}", get(get_order_request))
         .with_state(Arc::new(App { db, cache }));
 
     let port = env::var("PORT").unwrap_or_else(|_| "8080".into());
