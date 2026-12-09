@@ -142,6 +142,27 @@ workers never lock the same rows. This run used a 60 s warm-up, now the default 
   high (p99 48–76 ms where later steps gave 9–19 ms). The stage 1 run above used it, so its
   p99s are probably high; with 60 s, 1 worker gives 10.7 ms at 3,756 req/s instead of 19 ms.
 
+**Hunting the ~200 ms stall** (cloud, 2026-12-09; `results/*-s01-stall-*`). Stage 1 with 1
+worker, steps 1.15× apart from 3,000 req/s, run three times with different CPU sampling.
+Every run also records the load generator's core.
+
+| Sampling | p95 / p99 at 3,000–3,449 req/s | At 3,966 req/s | Load generator core (max) |
+|---|---|---|---|
+| `docker stats` back to back (the old default) | 34–35 / 48–49 ms | p99 75 ms, max 191 ms | 50% |
+| every 5 s (`STATS_INTERVAL`, now the default) | 10.4–10.5 / 12.4–12.8 ms | p99 69 ms, max 190 ms | 43% |
+| none (`STATS=none`) | 10.4–10.5 / 12.3–12.7 ms | p99 72 ms, max 192 ms | 17% |
+
+- The back-to-back sampler distorted results: it tripled p95 at moderate load. Sampling
+  every 5 s is indistinguishable from not sampling. Earlier stages' latencies were measured
+  with the old sampler, so they are probably somewhat high; their capacities held up.
+- The stall is not the sampler and not the load generator: with no sampling at all, and the
+  load generator's core under 50% busy, 3,966 req/s still fails with a ~190 ms maximum.
+  Stage 1's write capacity is between 3,449 and 3,966 req/s (3,756 passed on other VMs).
+- It probably isn't Postgres either. In the earlier 1-worker run with `PGWAITS=1`, Postgres
+  never had more than 2 queries active, and the disk's worst second averaged ~10 ms per
+  write. So the stall is most likely before orders reach Postgres (the app's queue, pool or
+  runtime, or the network). This is unconfirmed: Postgres was sampled every 0.5 s.
+
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
 default `NORMAL`. Each commit waits for the disk, and with 8 connections the waiting writers
