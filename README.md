@@ -70,7 +70,7 @@ hour while they exist.
 |---|---|---|---|
 | 0 | one app server + SQLite | reads: app CPU (103% of its 1 vCPU); writes: SQLite's single writer (app CPU only 32%) | 14,426 / 1,917 |
 | 0 | one app server + Postgres (pool 64) | reads: app CPU (its 1 vCPU) once the pool stopped limiting; writes: the db disk, flushing each commit to the write-ahead log | 28,274 / 1,917 |
-| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker) | writes: one batch commits at a time, so each waits for the previous batch's round trips and flush (disk only 32% busy) | (unchanged) / 3,756 |
+| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker), Postgres on an uncached data disk | writes: occasional slow commits, mostly Postgres creating new 16 MB WAL files on the fresh database (see below) | (unchanged) / 4,560 |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -178,6 +178,25 @@ over 50 ms. This VM pair failed already at 3,000 req/s (p99 88 ms, max 255 ms).
   on the VM's OS disk, which has Azure host caching set to `ReadWrite`
   (`infra/azure/main.tf`); a flush must then push through the host cache, and Azure advises
   a separate data disk without host caching for database logs. Not yet tested.
+
+**Uncached data disk for Postgres** (cloud, 2026-12-09; `results/*-s01-disk-*`). The db VM
+now gets a Premium SSD data disk attached with `caching = None`, mounted at `/data`, and
+Postgres keeps its data there.
+
+| Stage 1 writes | Capacity | p99 at 3,449 req/s | Worst batch | Seconds with a 25–50 ms batch |
+|---|---|---|---|---|
+| OS disk, host cache `ReadWrite` | 3,449–3,966 (one VM pair: below 3,000) | 12.7 ms (88 ms at 3,000 on that pair) | 171 ms | nearly all |
+| data disk, no host cache | **4,560** | 15.9 ms | 118 ms | none |
+
+Data disk writes averaged 1.65 ms (worst second 34 ms). 15 batches still took over 50 ms:
+
+- One slow batch ~4 s after each step started (50–80 ms): a benchmark start-up effect,
+  not steady-state behaviour.
+- From 3,966 req/s, a 115–118 ms stall every ~10 s. Twice the Postgres sampler caught
+  `IO:WalInitSync` at exactly those moments: Postgres creating and zero-filling a new 16 MB
+  WAL segment, which commits wait for. On a fresh database every segment is new; a
+  long-running one recycles old segments, so this is largely a benchmark artifact. Not yet
+  fixed (`wal_init_zero = off` is the candidate).
 
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
