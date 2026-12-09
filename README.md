@@ -70,7 +70,7 @@ hour while they exist.
 |---|---|---|---|
 | 0 | one app server + SQLite | reads: app CPU (103% of its 1 vCPU); writes: SQLite's single writer (app CPU only 32%) | 14,426 / 1,917 |
 | 0 | one app server + Postgres (pool 64) | reads: app CPU (its 1 vCPU) once the pool stopped limiting; writes: the db disk, flushing each commit to the write-ahead log | 28,274 / 1,917 |
-| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker), Postgres on an uncached data disk | writes: occasional slow commits, mostly Postgres creating new 16 MB WAL files on the fresh database (see below) | (unchanged) / 4,560 |
+| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step fails on slow commits a few seconds after it starts (cause unknown, see below) | (unchanged) / 6,934 |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -197,6 +197,23 @@ Data disk writes averaged 1.65 ms (worst second 34 ms). 15 batches still took ov
   WAL segment, which commits wait for. On a fresh database every segment is new; a
   long-running one recycles old segments, so this is largely a benchmark artifact. Not yet
   fixed (`wal_init_zero = off` is the candidate).
+
+**Reusing WAL segments** (cloud, 2026-12-09; `results/*-s01-walwarm-*`). With
+`min_wal_size=2GB`, Postgres keeps WAL segments for reuse instead of deleting them. Before
+the run, ~1 GB of WAL was written and dropped (a throwaway table, then `CHECKPOINT`), leaving
+58 segments ready, as on a database that has been running a while.
+
+| Writes (req/s) | 3,000 | 3,966 | 4,560 | 5,244 | 6,030 | 6,934 | 7,974 |
+|---|---|---|---|---|---|---|---|
+| p99 (ms) | 17.3 | 17.6 | 18.4 | 18.5 | 18.0 | 18.1 | 121.9 ✗ |
+
+- No `IO:WalInitSync` waits at all, and p99 stays flat at about 18 ms up to 6,934 req/s:
+  **stage 1 writes reach 6,934 req/s, 3.6× stage 0.**
+- At 6,934 req/s nothing is near a limit: Postgres CPU 16%, app 16%, load generator 20%,
+  disk 29% busy.
+- The 9 batches over 50 ms all came 3–9 s after a step started, and grew with the rate
+  (53 ms at 3,000 req/s, 150 ms at 7,974). Two of them failed the 7,974 step. Their slow
+  phase is the commit; why a step's start slows Postgres's commits isn't known yet.
 
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
