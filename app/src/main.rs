@@ -10,7 +10,7 @@
 //! (default 512) caps a batch and BATCH_WORKERS (default 1) sets how many commit at once,
 //! each owning a share of the products.
 //! READ_CACHE=1 (stage 2) caches product responses in memory: up to CACHE_SIZE products
-//! (default 100000), each for at most CACHE_TTL_MS (default 1000); see `get_product`.
+//! (default 100000), each for at most CACHE_TTL_MS (default 10000); see `get_product`.
 //! DIAG=1 prints a timing line every second and details of any batch slower than 50 ms
 //! (see `mod diag`).
 //! SQLITE_SYNC is `NORMAL` (default: commits survive an app crash, not a power loss) or
@@ -706,7 +706,7 @@ async fn main() {
 
     let cache = matches!(env::var("READ_CACHE").as_deref(), Ok("1" | "true" | "on")).then(|| {
         let size: u64 = env::var("CACHE_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
-        let ttl: u64 = env::var("CACHE_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        let ttl: u64 = env::var("CACHE_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
         eprintln!("reads: cached (up to {size} products, {ttl} ms each)");
         moka::future::Cache::builder()
             .max_capacity(size)

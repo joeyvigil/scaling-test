@@ -1,7 +1,9 @@
 # Stage 2 on cloud VMs: stage 1 (batched writes, Postgres on the uncached data disk, WAL
 # warm-up) plus an in-memory read cache in the app (READ_CACHE=1). Sourced by
 # `bench/cloud.sh deploy 02-read-cache postgres`.
-# Env: CACHE_SIZE (products, default 100000), CACHE_TTL_MS (default 1000), and everything
+# Env: CACHE_SIZE (products, default 100000), CACHE_TTL_MS (default 10000: at 5,000 reads/s
+# locally, 1 s gave a 44% hit rate, 10 s 65%, 60 s ~83%), READ_CACHE=0 (stage 1 behaviour,
+# for comparisons on the same VMs), and everything
 # stage 1's deploy takes (POOL_SIZE, BATCH_*, DIAG, WAL_WARM).
 # min_wal_size=2GB keeps the WAL segments written while seeding for reuse, so the benchmark
 # doesn't stall on creating and zero-filling new 16 MB segments (IO:WalInitSync), as a
@@ -29,7 +31,7 @@ on "$app" "docker run -d --name app --restart unless-stopped --network host $APP
   -e DATABASE_URL=postgres://app:app@$(priv "$db"):5432/catalog -e POOL_SIZE=${POOL_SIZE:-64} \
   -e ORDER_BATCH=1 -e BATCH_MAX=${BATCH_MAX:-512} -e BATCH_WORKERS=${BATCH_WORKERS:-1} \
   -e DIAG=${DIAG:-0} \
-  -e READ_CACHE=1 -e CACHE_SIZE=${CACHE_SIZE:-100000} -e CACHE_TTL_MS=${CACHE_TTL_MS:-1000} \
+  -e READ_CACHE=${READ_CACHE:-1} -e CACHE_SIZE=${CACHE_SIZE:-100000} -e CACHE_TTL_MS=${CACHE_TTL_MS:-10000} \
   scaling-catalog" >/dev/null
 
 if [[ ${WAL_WARM:-1} != 0 ]]; then

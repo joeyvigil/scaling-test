@@ -20,7 +20,7 @@ services:
       DIAG: "${DIAG:-0}"
       READ_CACHE: "${READ_CACHE:-1}"  # 0 = stage 1 behaviour, for A/B runs
       CACHE_SIZE: "${CACHE_SIZE:-100000}"
-      CACHE_TTL_MS: "${CACHE_TTL_MS:-1000}"
+      CACHE_TTL_MS: "${CACHE_TTL_MS:-10000}"
       SEED_ROWS: "${SEED_ROWS:-1000000}"
     depends_on: [postgres]
 

@@ -101,7 +101,7 @@ cmd_bench() {
     stats_hosts+="$n=$(priv "$n") "
   done
   colocated && : "${LOADGEN_CPU:=1}"
-  for v in START FACTOR STEP WARMUP SLO_MS MAX_ERR CONNECTIONS LOADGEN_CPU STATS_INTERVAL; do
+  for v in START FACTOR STEP WARMUP SLO_MS MAX_ERR CONNECTIONS LOADGEN_CPU STATS_INTERVAL MAX_RATE; do
     [[ -n ${!v:-} ]] && passthru+=("$v=${!v}")
   done
   # The load generator samples CPU on the other VMs over SSH with its own key, so this

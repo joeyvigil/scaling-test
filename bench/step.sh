@@ -10,6 +10,8 @@
 # Env:
 #   TARGET=http://127.0.0.1:18081   base URL of the deployment
 #   START=500 FACTOR=1.4            first rate (req/s) and growth per step
+#   MAX_RATE=                       stop after the last step at or below this rate (e.g.
+#                                   START=6000 MAX_RATE=6000 STEP=180s holds one rate)
 #   STEP=30s WARMUP=60s             measured time per step, warmup at START (15s wasn't
 #                                   enough after a fresh 1M-row load: the first step's
 #                                   p99 came out 3-5x high)
@@ -36,6 +38,7 @@ WARMUP=${WARMUP:-60s}
 SLO_MS=${SLO_MS:-50}
 MAX_ERR=${MAX_ERR:-0.01}
 CONNECTIONS=${CONNECTIONS:-512}
+MAX_RATE=${MAX_RATE:-}
 LOADGEN_CPU=${LOADGEN_CPU:-}
 STATS=${STATS:-docker}
 STATS_FILTER=${STATS_FILTER:-scaling}
@@ -149,6 +152,7 @@ while :; do
   [[ $pass == yes ]] || break
   capacity=$rate
   rate=$(awk -v r="$rate" -v f="$FACTOR" 'BEGIN { printf "%d", r * f }')
+  [[ -n $MAX_RATE ]] && (( rate > MAX_RATE )) && break
 done
 
 echo "capacity: $capacity req/s (p99 <= ${SLO_MS} ms)" | tee -a "$OUT/env.txt"
