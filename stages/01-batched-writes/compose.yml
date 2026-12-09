@@ -17,6 +17,7 @@ services:
       ORDER_BATCH: "${ORDER_BATCH:-1}"  # 0 = stage 0 behaviour, for A/B runs
       BATCH_MAX: "${BATCH_MAX:-512}"
       BATCH_WORKERS: "${BATCH_WORKERS:-1}"
+      DIAG: "${DIAG:-0}"
       SEED_ROWS: "${SEED_ROWS:-1000000}"
     depends_on: [postgres]
 

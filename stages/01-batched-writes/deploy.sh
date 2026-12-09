@@ -2,7 +2,8 @@
 # (ORDER_BATCH=1) so many orders share one write-ahead-log flush. Sourced by
 # `bench/cloud.sh deploy 01-batched-writes postgres`, which provides on/priv/names/APP_CPUSET
 # and expects TARGET to be set.
-# Env: POOL_SIZE (default 64), BATCH_MAX (default 512), BATCH_WORKERS (default 1).
+# Env: POOL_SIZE (default 64), BATCH_MAX (default 512), BATCH_WORKERS (default 1),
+# DIAG=1 (per-second timing lines in the app log; bench/cloud.sh saves it with the results).
 profile=$1
 [[ $profile == postgres ]] || { echo "stage 1 is Postgres only (profile: postgres)" >&2; return 1; }
 app=$(names app | head -1)
@@ -18,6 +19,7 @@ on "$db" 'docker rm -f postgres >/dev/null 2>&1; docker volume rm -f pg-data >/d
 on "$app" "docker run -d --name app --restart unless-stopped --network host $APP_CPUSET \
   -e DATABASE_URL=postgres://app:app@$(priv "$db"):5432/catalog -e POOL_SIZE=${POOL_SIZE:-64} \
   -e ORDER_BATCH=1 -e BATCH_MAX=${BATCH_MAX:-512} -e BATCH_WORKERS=${BATCH_WORKERS:-1} \
+  -e DIAG=${DIAG:-0} \
   scaling-catalog" >/dev/null
 
 TARGET="http://$(priv "$app"):8080"

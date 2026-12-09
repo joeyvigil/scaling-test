@@ -124,8 +124,10 @@ cmd_bench() {
     "cd ~/scaling && env TARGET=$target STATS=${STATS:-ssh} STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'"
   log "fetching results"
   on "$lg" 'cd ~/scaling/results && tar -cz .' | tar -xz -C results
+  local dir; dir=$(ls -d results/*-"$label-$scenario" | tail -1)
+  # The app's log covers the whole deployment; with DIAG=1 it has per-second timings.
+  for n in $(names app); do on "$n" 'docker logs app 2>&1' > "$dir/app-$n.log" || true; done
   if [[ -n $db ]]; then
-    local dir; dir=$(ls -d results/*-"$label-$scenario" | tail -1)
     on "$db" 'kill $(cat ~/pgdiag.pid) 2>/dev/null; sleep 1; cd ~ && tar -cz pgdiag-*' | tar -xz -C "$dir"
     log "Postgres waits → $dir/pgdiag-waits.txt, disk → $dir/pgdiag-iostat.txt"
   fi

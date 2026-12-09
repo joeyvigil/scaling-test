@@ -9,6 +9,8 @@
 //! ORDER_BATCH=1 (Postgres only, stage 1) sends orders through the batcher below; BATCH_MAX
 //! (default 512) caps a batch and BATCH_WORKERS (default 1) sets how many commit at once,
 //! each owning a share of the products.
+//! DIAG=1 prints a timing line every second and details of any batch slower than 50 ms
+//! (see `mod diag`).
 //! SQLITE_SYNC is `NORMAL` (default: commits survive an app crash, not a power loss) or
 //! `FULL` (every commit waits for the disk, as Postgres does).
 
@@ -145,10 +147,11 @@ async fn pg_order(pool: &deadpool_postgres::Pool, o: NewOrder) -> Result<Order, 
 // the popular products and queued on each other's row locks, gaining nothing.)
 
 type OrderReply = oneshot::Sender<Result<Order, ApiError>>;
+type Queued = (NewOrder, OrderReply, std::time::Instant);
 
 struct Batcher {
     /// One queue per worker; queues[i] carries the orders for the products worker i owns.
-    queues: Vec<mpsc::Sender<(NewOrder, OrderReply)>>,
+    queues: Vec<mpsc::Sender<Queued>>,
 }
 
 impl Batcher {
@@ -173,14 +176,14 @@ impl Batcher {
     async fn order(&self, o: NewOrder) -> Result<Order, ApiError> {
         let (reply, result) = oneshot::channel();
         let queue = &self.queues[self.owner(o.product_id)];
-        queue.send((o, reply)).await.map_err(|_| INTERNAL)?;
+        queue.send((o, reply, std::time::Instant::now())).await.map_err(|_| INTERNAL)?;
         result.await.unwrap_or(Err(INTERNAL))
     }
 }
 
 async fn batch_worker(
     pool: deadpool_postgres::Pool,
-    mut rx: mpsc::Receiver<(NewOrder, OrderReply)>,
+    mut rx: mpsc::Receiver<Queued>,
     max: usize,
 ) {
     let mut buf = Vec::with_capacity(max);
@@ -189,7 +192,14 @@ async fn batch_worker(
         if rx.recv_many(&mut buf, max).await == 0 {
             return;
         }
-        let (orders, replies): (Vec<NewOrder>, Vec<OrderReply>) = buf.drain(..).unzip();
+        let started = std::time::Instant::now();
+        let mut orders = Vec::with_capacity(buf.len());
+        let mut replies = Vec::with_capacity(buf.len());
+        for (o, reply, queued) in buf.drain(..) {
+            diag::max(&diag::QUEUE_MAX_US, started.duration_since(queued));
+            orders.push(o);
+            replies.push(reply);
+        }
         // One retry covers a dropped connection; after that the whole batch fails.
         let results = match pg_order_batch(&pool, &orders).await {
             Ok(r) => r,
@@ -204,6 +214,9 @@ async fn batch_worker(
         for (reply, r) in replies.into_iter().zip(results) {
             let _ = reply.send(r); // the client may have gone away
         }
+        diag::BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        diag::max(&diag::BATCH_MAX_US, started.elapsed());
+        diag::BATCH_SIZE_MAX.fetch_max(orders.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -214,8 +227,11 @@ async fn pg_order_batch(
     pool: &deadpool_postgres::Pool,
     orders: &[NewOrder],
 ) -> Result<Vec<Result<Order, ApiError>>, String> {
+    let mut t = diag::Phases::new();
     let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    t.mark("pool");
     let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    t.mark("begin");
 
     let mut ids: Vec<i32> = orders.iter().map(|o| o.product_id).collect();
     ids.sort_unstable();
@@ -229,6 +245,7 @@ async fn pg_order_batch(
         .iter()
         .map(|r| (r.get(0), (r.get(1), r.get(2))))
         .collect();
+    t.mark("lock");
 
     let mut taken: HashMap<i32, i64> = HashMap::new();
     let (mut ins_product, mut ins_qty, mut ins_total) = (Vec::new(), Vec::new(), Vec::new());
@@ -253,6 +270,7 @@ async fn pg_order_batch(
         let (dec_ids, dec_qty): (Vec<i32>, Vec<i64>) = taken.into_iter().unzip();
         let dec = tx.prepare_cached(BATCH_DECREMENT).await.map_err(|e| e.to_string())?;
         tx.execute(&dec, &[&dec_ids, &dec_qty]).await.map_err(|e| e.to_string())?;
+        t.mark("update");
         let next_ids = tx.prepare_cached(BATCH_IDS).await.map_err(|e| e.to_string())?;
         order_ids = tx
             .query(&next_ids, &[&(ins_product.len() as i32)])
@@ -261,12 +279,16 @@ async fn pg_order_batch(
             .iter()
             .map(|r| r.get(0))
             .collect();
+        t.mark("ids");
         let ins = tx.prepare_cached(BATCH_INSERT).await.map_err(|e| e.to_string())?;
         tx.execute(&ins, &[&order_ids, &ins_product, &ins_qty, &ins_total])
             .await
             .map_err(|e| e.to_string())?;
+        t.mark("insert");
     }
     tx.commit().await.map_err(|e| e.to_string())?;
+    t.mark("commit");
+    t.report_if_slow(orders.len());
 
     Ok(outcomes
         .into_iter()
@@ -488,12 +510,126 @@ async fn create_order(
     if o.quantity < 1 {
         return Err((StatusCode::BAD_REQUEST, "quantity must be >= 1"));
     }
-    match &*db {
+    let started = std::time::Instant::now();
+    let result = match &*db {
         Db::Pg(_, Some(b)) => b.order(o).await,
         Db::Pg(p, None) => pg_order(p, o).await,
         Db::Lite(p) => lite_order(p, o).await,
+    };
+    diag::order_done(started.elapsed());
+    result.map(|order| (StatusCode::CREATED, Json(order)))
+}
+
+// ---------- Diagnostics (DIAG=1) ----------
+//
+// To locate latency stalls. With DIAG=1, once a second:
+//   diag 18:13:34 orders=5021 slow=0 order_max=12.3ms queue_max=4.1ms batches=410
+//        batch_max=9.8ms size_max=31 lag_max=0.4ms
+// order_*: time inside the order handler (after the request is parsed, until the reply);
+// slow counts orders over 50 ms. queue_max: longest wait in a batcher queue. batch_*: one
+// batch, from pickup to replies sent. lag_max: how late a 10 ms timer fired, i.e. how long
+// the async runtime was unable to run tasks. A batch over 50 ms also logs its phases.
+// If clients see stalls that none of these show, the time is spent outside the handler
+// (network, kernel, HTTP layer).
+mod diag {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    pub static ORDERS: AtomicU64 = AtomicU64::new(0);
+    pub static SLOW: AtomicU64 = AtomicU64::new(0);
+    pub static ORDER_MAX_US: AtomicU64 = AtomicU64::new(0);
+    pub static QUEUE_MAX_US: AtomicU64 = AtomicU64::new(0);
+    pub static BATCHES: AtomicU64 = AtomicU64::new(0);
+    pub static BATCH_MAX_US: AtomicU64 = AtomicU64::new(0);
+    pub static BATCH_SIZE_MAX: AtomicU64 = AtomicU64::new(0);
+    pub static LAG_MAX_US: AtomicU64 = AtomicU64::new(0);
+    const SLOW_US: u64 = 50_000;
+
+    pub fn max(a: &AtomicU64, d: Duration) {
+        a.fetch_max(d.as_micros() as u64, Relaxed);
     }
-    .map(|order| (StatusCode::CREATED, Json(order)))
+
+    pub fn order_done(d: Duration) {
+        ORDERS.fetch_add(1, Relaxed);
+        if d.as_micros() as u64 > SLOW_US {
+            SLOW.fetch_add(1, Relaxed);
+        }
+        max(&ORDER_MAX_US, d);
+    }
+
+    /// Phase timer for one batch; prints the phases if the batch took over 50 ms.
+    pub struct Phases {
+        start: Instant,
+        last: Instant,
+        marks: Vec<(&'static str, Duration)>,
+    }
+
+    impl Phases {
+        pub fn new() -> Self {
+            let now = Instant::now();
+            Phases { start: now, last: now, marks: Vec::with_capacity(8) }
+        }
+        pub fn mark(&mut self, name: &'static str) {
+            let now = Instant::now();
+            self.marks.push((name, now - self.last));
+            self.last = now;
+        }
+        pub fn report_if_slow(&self, size: usize) {
+            let total = self.start.elapsed();
+            if ON.load(Relaxed) && total.as_micros() as u64 > SLOW_US {
+                let phases: Vec<String> =
+                    self.marks.iter().map(|(n, d)| format!("{n}={:.1}ms", ms(*d))).collect();
+                eprintln!("slow batch {} size={size} total={:.1}ms {}", clock(), ms(total), phases.join(" "));
+            }
+        }
+    }
+
+    fn ms(d: Duration) -> f64 {
+        d.as_secs_f64() * 1000.0
+    }
+    fn take_ms(a: &AtomicU64) -> f64 {
+        a.swap(0, Relaxed) as f64 / 1000.0
+    }
+    /// UTC wall clock, HH:MM:SS.mmm, to line up with load generator and VM timestamps.
+    fn clock() -> String {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let s = t.as_secs() % 86_400;
+        format!("{:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, t.subsec_millis())
+    }
+
+    pub fn start() {
+        ON.store(true, Relaxed);
+        tokio::spawn(async {
+            let tick = Duration::from_millis(10);
+            let mut last = Instant::now();
+            loop {
+                tokio::time::sleep(tick).await;
+                let now = Instant::now();
+                max(&LAG_MAX_US, (now - last).saturating_sub(tick));
+                last = now;
+            }
+        });
+        tokio::spawn(async {
+            let mut every = tokio::time::interval(Duration::from_secs(1));
+            every.tick().await;
+            loop {
+                every.tick().await;
+                eprintln!(
+                    "diag {} orders={} slow={} order_max={:.1}ms queue_max={:.1}ms batches={} batch_max={:.1}ms size_max={} lag_max={:.1}ms",
+                    &clock()[..8],
+                    ORDERS.swap(0, Relaxed),
+                    SLOW.swap(0, Relaxed),
+                    take_ms(&ORDER_MAX_US),
+                    take_ms(&QUEUE_MAX_US),
+                    BATCHES.swap(0, Relaxed),
+                    take_ms(&BATCH_MAX_US),
+                    BATCH_SIZE_MAX.swap(0, Relaxed),
+                    take_ms(&LAG_MAX_US),
+                );
+            }
+        });
+    }
 }
 
 #[tokio::main]
@@ -502,6 +638,9 @@ async fn main() {
     let pool_size: usize = env::var("POOL_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
     let seed_rows: i32 = env::var("SEED_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000_000);
 
+    if matches!(env::var("DIAG").as_deref(), Ok("1" | "true" | "on")) {
+        diag::start();
+    }
     let db = if let Some(path) = url.strip_prefix("sqlite:") {
         Db::Lite(lite_setup(path, pool_size, seed_rows).await)
     } else {
