@@ -4,6 +4,86 @@ Start with one Axum server and one database, load it until something breaks, add
 piece of architecture that fixes that bottleneck, and repeat. Each stage is kept so it
 can be rerun.
 
+This is a performance experiment, not production code: there is no authentication, no TLS
+between app and database, and the database password is a hardcoded test value.
+
+## Results at a glance
+
+Two 2-vCPU Azure VMs (`Standard_D2als_v7`): one runs the app (on 1 vCPU) next to the load
+generator, the other runs Postgres. Capacity is the highest request rate held with p99 at
+or under 50 ms and under 1% errors. Every order is durable (on disk) before the app
+confirms it.
+
+| Stage | Architecture | Reads (req/s) | Writes (req/s) |
+|---|---|---|---|
+| 0 | one app server + Postgres | 28,274 | 1,917 |
+| 1 | + orders committed in batches, Postgres on an uncached data disk, WAL segments reused | 34,692 | 6,934 |
+| **2** | **+ in-memory read cache, kernel writeback tuned on the db VM** | **69,773** | **11,562** |
+| 3 | + asynchronous orders (`202` once queued, placed in the background) | 69,773 | 6,612 accepted |
+
+**Stage 2 is the recommended configuration** (`bench/cloud.sh deploy 02-read-cache
+postgres`). Stage 3 replies about twice as fast but carries ~40% less write load, because
+its queue lives on the same database and disk it was meant to protect; it stays as a
+measured trade-off (details below). SQLite, measured in stage 0, reached 14,426 reads and
+1,917 writes per second with relaxed durability, and below 200 writes/s once every commit
+had to reach the disk.
+
+At the top rates nothing was saturated except, on reads, the shared app VM: at 11,562
+writes/s Postgres used ~17% CPU and its disk was 26% busy; at ~70,000 reads/s the load
+generator's core was 85–88% busy.
+
+## What we learned
+
+- **The bottlenecks were mostly configuration, not architecture.** In order: the app's
+  connection pool (16 → 64), Azure's host cache on the database disk, Postgres creating new
+  WAL files on a fresh database, and the kernel's 30-second writeback bursts. None would
+  have been fixed by splitting the app into services.
+- **Batching is the big write lever.** One commit (and one disk flush) per batch instead of
+  per order took writes from 1,917 to 6,934 req/s before any disk tuning.
+- **A small cache goes a long way on skewed traffic.** With 10 s expiry, 93% of reads were
+  served from memory, doubling read capacity and taking Postgres from 89% to 27% CPU.
+- **Textbook patterns need measuring.** A single SQLite writer, partitioned batch workers
+  and asynchronous orders all sounded like wins and weren't, here. Each is recorded with
+  the reason.
+- **Measure the measurement.** A tight `docker stats` loop tripled p95 latency, and a
+  15-second warm-up made every first step look slow. Both were caught only by testing the
+  benchmark itself.
+- **Find the cause before fixing.** The "~200 ms stall" was blamed in turn on the
+  sampler, the load generator, step starts and the app; per-phase timing in the app
+  (`DIAG=1`), Postgres wait events (`PGWAITS=1`) and per-second disk stats eventually
+  located it in commit flushes and then the kernel's writeback.
+
+## Capacity in practice
+
+Rough estimates, assuming the endpoints stay this simple and peaks are run at about half
+of measured capacity (~35,000 reads/s, ~6,000 writes/s):
+
+- **Chat app, 1 million users** (25% active daily, 50 messages each): ~700 message
+  writes/s at peak, about 6% of write capacity, and 25–50k open connections. Speed would
+  carry roughly 10 million users. The first real limit is storage: ~5 GB of messages a
+  day fills the 64 GB data disk in about two weeks.
+- **Store, 10 million users** (5% active daily, ~60 product lookups each, 2–3% buy):
+  ~3,500 reads/s at a 10× sale peak and tens of orders per second, a few percent of
+  capacity.
+
+What would break first in practice: heavier queries (search, joins, reports cost 10–100×
+a single-row read), data outgrowing the database VM's 4 GB of memory, and availability:
+one app server and one database means one failure stops everything.
+
+## Going further
+
+The Azure Free Trial caps a region at 4 vCPUs and refuses increases, so the classic
+scale-out stages couldn't be measured here:
+
+- **more app servers behind a load balancer**, for reads and availability (the app is
+  CPU-bound on reads; a separate load-generator VM would also show the cache's real limit);
+- **read replicas**, for database reads and failover;
+- **sharding**, once one database can't take the writes;
+- **a separate queue (e.g. Kafka) or slow downstream work**, the conditions under which
+  stage 3's asynchronous orders would pay off.
+
+With more quota, `infra/azure` scales by raising a VM count (see "Where it runs").
+
 ## The app
 
 A small product catalog (`app/`, Rust + Axum), backed by SQLite or Postgres
@@ -27,11 +107,13 @@ and raises it by 1.4× per step until a step misses the target:
 - more than **1%** errors, or
 - achieved rate below 95% of the offered rate.
 
-**Capacity** is the last rate that passed. During each step it samples CPU per container,
-which is how a stage's bottleneck gets identified.
+**Capacity** is the last rate that passed. A run first warms up for 60 s at the starting
+rate; during each step the benchmark samples CPU per container every 5 s and the load
+generator's core every second, which is how a stage's bottleneck gets identified. `PGWAITS=1` also records Postgres
+wait events and disk stats; `DIAG=1` makes the app log per-second timings.
 
 Databases keep production durability (Postgres `fsync` on; SQLite WAL with
-`synchronous=NORMAL`).
+`synchronous=NORMAL`, or `SQLITE_SYNC=FULL` to wait for the disk on every commit).
 
 ## Where it runs
 
@@ -42,7 +124,9 @@ is real. Everything is built and debugged locally first (same image, pinned CPUs
 variable: by default one `app` and one `db`, both non-burstable 2-vCPU
 (`Standard_D2als_v7`) Ubuntu 24.04 machines with Docker. SSH is open only to your IP;
 the VMs reach each other over the private network. A stage scales out by raising a count
-and re-applying.
+and re-applying. Database VMs also get a Premium SSD data disk without host caching for
+Postgres (mounted at `/data`) and write dirty file data after 5 s instead of 30 s; both came
+out of the stage 1–2 findings.
 
 The default fits an Azure Free Trial, which caps a region at 4 vCPUs and can't raise it.
 With no `loadgen` VM, the load generator runs on `app-1`, pinned to CPU 1 while the app is
@@ -54,9 +138,9 @@ and give the app both CPUs.
 ```bash
 az login                                        # once per machine
 bench/cloud.sh up                               # create VMs (shows the plan, asks first)
-bench/cloud.sh deploy 00-single-node postgres   # ship the image, start the stage
-bench/cloud.sh bench s00-postgres read          # stepped load from the load generator
-bench/cloud.sh bench s00-postgres write
+bench/cloud.sh deploy 02-read-cache postgres    # ship the image, start a stage
+bench/cloud.sh bench s02 read                   # stepped load from the load generator
+bench/cloud.sh bench s02 write
 bench/cloud.sh down                             # destroy everything: stop paying
 ```
 
@@ -64,7 +148,7 @@ Results land in `results/` as with local runs, with per-container CPU from the a
 database VMs. **Always run `down` at the end of a session**: the VMs cost credit by the
 hour while they exist.
 
-## Stages
+## Stages in detail
 
 | # | Architecture | Bottleneck found | Capacity (read / write) |
 |---|---|---|---|
@@ -330,11 +414,17 @@ the sibling hyperthread, so not comparable with cloud numbers):
 
 ## Running locally
 
+Every stage has a compose file with the same CPU pinning (app on CPUs 0–1, Postgres on 2,
+CPU 3 left for the load generator):
+
 ```bash
-cd stages/00-single-node && docker compose --profile postgres up --build -d && cd -
-LOADGEN_CPU=3 bench/step.sh s00-postgres read
-LOADGEN_CPU=3 bench/step.sh s00-postgres write
+cd stages/02-read-cache && docker compose up --build -d && cd -   # or 00-single-node (--profile postgres|sqlite), 01-batched-writes, 03-async-orders
+LOADGEN_CPU=3 bench/step.sh s02 read
+LOADGEN_CPU=3 bench/step.sh s02 write
 ```
+
+Local numbers on a laptop are useful for checking that something works, not for how fast it
+is: repeated runs here varied by 2× or more.
 
 Requires Docker, [oha](https://github.com/hatoo/oha), `jq`, `curl` and Python 3. Cloud runs also need
 [mise](https://mise.jdx.dev) (pins Terraform via `mise.toml`) and the Azure CLI.
