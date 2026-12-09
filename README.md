@@ -72,6 +72,7 @@ hour while they exist.
 | 0 | one app server + Postgres (pool 64) | reads: app CPU (its 1 vCPU) once the pool stopped limiting; writes: the db disk, flushing each commit to the write-ahead log | 28,274 / 1,917 |
 | 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step failed on ~100 ms commit stalls every ~30.7 s, since traced to kernel writeback and fixed (see stage 2, where writes reach 11,562) | 34,692 (same-VM baseline for stage 2) / 6,934 |
 | 2 | stage 1 + an in-memory read cache in the app (`READ_CACHE=1`, 10 s expiry); db VM writes dirty data after 5 s | reads: 93% served from the cache; at ~70–80k the load generator (sharing app-1) reaches 85–88% of its core. Writes: nothing saturated at 11,562 (CPUs ≤ 34%, disk 26% busy); at 13,296 the pre-generated WAL runs out and new segments stall commits (`IO:WalInitSync`) | **69,773** / **11,562** |
+| 3 | stage 2 + asynchronous orders (`ASYNC_ORDERS=1`): 202 once the request is durably queued in Postgres, placed by a background processor | writes: accepting is the limit, because every order is now written twice (queue insert, then processing and a queue-row update) on the same database and disk; Postgres does ~2× the work per order | (unchanged) / 6,612 accepted (sync on the same VMs: 11,562) |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -270,6 +271,39 @@ generator ~29%, and the data disk 26% busy. The 13,296 step fails on ~107 ms com
 ~3 s with `IO:WalInitSync` back in the waits: at ~5 MB/s of WAL the ~1 GB pre-generated for
 reuse runs out and Postgres creates new segments again. That's the fresh database, not the
 design; a larger warm-up (or a database that has been running a while) would go further.
+
+**Stage 3, asynchronous orders** (cloud, 2026-12-09; `results/*-s03-*`). With
+`ASYNC_ORDERS=1`, `POST /orders` inserts the request into `order_requests` (batched: one
+statement, one WAL flush) and answers `202` with a request id once that commit is durable.
+A processor claims pending requests (`FOR UPDATE SKIP LOCKED`), places them with the stage 1
+batch logic and marks each placed or failed in the same transaction; `GET
+/orders/{request_id}` reports the outcome. Same VMs, fresh database per run:
+
+| Writes | Stage 2, synchronous (`201` = placed) | Stage 3, asynchronous (`202` = queued) |
+|---|---|---|
+| capacity | **11,562** | 6,612 |
+| reply time at ~6,600 req/s, p50 / p99 | 13.6 / 22.0 ms | **6.2 / 13.2 ms** |
+| time until the order is placed | the reply | reply + queue lag (lag p50 13.2, p99 32.2 ms) |
+| Postgres CPU at ~6,600 req/s | 7% | 14% |
+| 30 s burst at 20,000 req/s, p50 / p95 / p99 | 15.6 / 69.1 / 103.9 ms | **8.5 / 34.0** / 157.8 ms |
+| queue drained after the burst | – | 0.02 s after the last request |
+
+- Asynchronous replies are about twice as fast at moderate load, but capacity is ~40%
+  lower and an order takes longer to be placed (~6 ms to accept + ~13 ms queued, against
+  ~14 ms synchronously). Every order is written twice: into the queue (its own commit and
+  flush) and again when processed (plus an update of the queue row), so Postgres does about
+  twice the work per order, and accepting competes with processing for the same flushes.
+- The burst never built a backlog: the processor kept up at 20,000 orders/s and the queue
+  was empty 0.02 s after the last request. The limit was accepting, i.e. writing into a
+  queue that lives on the same database and disk it was meant to shield.
+- So here async buys faster acknowledgements and nothing else. It pays off when the slow
+  work comes after the queue (payments, email, other services) or when the queue lives on
+  separate, cheaper storage (a log such as Kafka, or another machine); this app has neither.
+- Correctness, checked locally: 20 concurrent orders against stock 3 give 20 accepted,
+  3 placed, 17 failed; with the app killed mid-load (104 requests pending), all 50,343
+  requests were placed exactly once after restart and stock totals matched. 49 of them were
+  committed but their `202` never reached the client: a retrying client would order twice,
+  the case idempotency keys exist for (not implemented).
 
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
