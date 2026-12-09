@@ -16,6 +16,9 @@
 #   SLO_MS=50 MAX_ERR=0.01          the latency/error target
 #   CONNECTIONS=512                 oha connection cap (must exceed rate x latency)
 #   LOADGEN_CPU=                    pin oha to these CPUs (taskset), when set
+#   STATS_INTERVAL=5                seconds between `docker stats` samples (each sample
+#                                   spawns processes; a tight loop was itself a suspect
+#                                   for latency stalls on the load generator's VM)
 #   STATS=docker                    sample `docker stats` for containers whose name matches
 #   STATS_FILTER=scaling            (STATS=none turns sampling off)
 #   STATS=ssh STATS_HOSTS="app-1=10.0.1.4 db-1=10.0.1.5"
@@ -37,6 +40,7 @@ LOADGEN_CPU=${LOADGEN_CPU:-}
 STATS=${STATS:-docker}
 STATS_FILTER=${STATS_FILTER:-scaling}
 STATS_HOSTS=${STATS_HOSTS:-}
+STATS_INTERVAL=${STATS_INTERVAL:-5}
 
 for bin in oha jq curl python3; do command -v "$bin" >/dev/null || { echo "missing $bin" >&2; exit 1; }; done
 curl -sf "$TARGET/health" >/dev/null || { echo "$TARGET/health is not answering" >&2; exit 1; }
@@ -62,6 +66,24 @@ else
   args+=(-m POST -T application/json -Z "$OUT/load/orders.txt")
   url="$TARGET/orders"
 fi
+# Busy % of the load generator's core (LOADGEN_CPU when it is a single CPU, else the whole
+# machine), once a second, as "loadgen/cpuN 87.0% -" lines in the step's stats file. If
+# this nears 100% the load generator, not the target, may be what limits the step.
+loadgen_sampler() {
+  local key=cpu a b
+  [[ $LOADGEN_CPU =~ ^[0-9]+$ ]] && key=cpu$LOADGEN_CPU
+  a=$(grep "^$key " /proc/stat)
+  while sleep 1; do
+    b=$(grep "^$key " /proc/stat)
+    awk -v a="$a" -v b="$b" -v k="$key" 'BEGIN {
+      split(a, x); split(b, y); t = 0
+      for (j = 2; j <= 9; j++) t += y[j] - x[j]          # user .. steal
+      idle = (y[5] - x[5]) + (y[6] - x[6])                # idle + iowait
+      printf "loadgen/%s %.1f%% -\n", k, t ? 100 * (t - idle) / t : 0 }'
+    a=$b
+  done
+}
+
 run_oha() { # rate duration [extra args...]
   local rate=$1 dur=$2; shift 2
   local pin=(); [[ -n $LOADGEN_CPU ]] && pin=(taskset -c "$LOADGEN_CPU")
@@ -79,7 +101,10 @@ while :; do
   fmt='{{.Name}} {{.CPUPerc}} {{.MemUsage}}'
   if [[ $STATS == docker ]]; then
     mapfile -t cids < <(docker ps -q --filter "name=$STATS_FILTER")
-    ( while :; do docker stats --no-stream --format "$fmt" "${cids[@]}" >>"$stats_file" 2>/dev/null || true; done ) &
+    ( while :; do
+        docker stats --no-stream --format "$fmt" "${cids[@]}" >>"$stats_file" 2>/dev/null || true
+        sleep "$STATS_INTERVAL"
+      done ) &
     samplers+=($!)
   elif [[ $STATS == ssh ]]; then
     for h in $STATS_HOSTS; do
@@ -87,10 +112,13 @@ while :; do
       ( while :; do
           ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "bench@$ip" \
             "docker stats --no-stream --format '$name/$fmt'" >>"$stats_file" 2>/dev/null || sleep 1
+          sleep "$STATS_INTERVAL"
         done ) &
       samplers+=($!)
     done
   fi
+  loadgen_sampler >>"$stats_file" &
+  samplers+=($!)
   run_oha "$rate" "$STEP" --output-format json > "$OUT/step-$rate.json" || true
   # `|| true`: pkill fails when the sampler is between commands, and set -e would then
   # end the run and leave the sampler running.

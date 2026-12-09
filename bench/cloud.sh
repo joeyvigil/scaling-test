@@ -101,7 +101,7 @@ cmd_bench() {
     stats_hosts+="$n=$(priv "$n") "
   done
   colocated && : "${LOADGEN_CPU:=1}"
-  for v in START FACTOR STEP WARMUP SLO_MS MAX_ERR CONNECTIONS LOADGEN_CPU; do
+  for v in START FACTOR STEP WARMUP SLO_MS MAX_ERR CONNECTIONS LOADGEN_CPU STATS_INTERVAL; do
     [[ -n ${!v:-} ]] && passthru+=("$v=${!v}")
   done
   # The load generator samples CPU on the other VMs over SSH with its own key, so this
@@ -121,7 +121,7 @@ cmd_bench() {
   log "syncing bench/ to $lg"
   tar -cz bench | on "$lg" 'rm -rf ~/scaling && mkdir -p ~/scaling/results && tar -xz -C ~/scaling'
   ssh "${SSH_OPTS[@]}" "bench@$(pub "$lg")" \
-    "cd ~/scaling && env TARGET=$target STATS=ssh STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'"
+    "cd ~/scaling && env TARGET=$target STATS=${STATS:-ssh} STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'"
   log "fetching results"
   on "$lg" 'cd ~/scaling/results && tar -cz .' | tar -xz -C results
   if [[ -n $db ]]; then
