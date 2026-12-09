@@ -30,7 +30,8 @@ services:
       POSTGRES_PASSWORD: app
       POSTGRES_DB: catalog
     # Default durability (fsync on): writes really hit the disk, as in production.
-    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=200"]
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=200",
+              "-c", "min_wal_size=2GB", "-c", "max_wal_size=4GB"]  # see deploy.sh
     volumes: [pg-data:/var/lib/postgresql]
 
 volumes:

@@ -2,6 +2,10 @@
 # (ORDER_BATCH=1) so many orders share one write-ahead-log flush. Sourced by
 # `bench/cloud.sh deploy 01-batched-writes postgres`, which provides on/priv/names/APP_CPUSET
 # and expects TARGET to be set.
+# min_wal_size=2GB keeps the WAL segments written while seeding for reuse, so the benchmark
+# doesn't stall on creating and zero-filling new 16 MB segments (IO:WalInitSync), as a
+# freshly created database otherwise does every ~10 s at 4,000+ orders/s. A long-running
+# database recycles its segments anyway; 2 GB is a common setting for write-heavy ones.
 # Env: POOL_SIZE (default 64), BATCH_MAX (default 512), BATCH_WORKERS (default 1),
 # DIAG=1 (per-second timing lines in the app log; bench/cloud.sh saves it with the results).
 profile=$1
@@ -16,7 +20,8 @@ on "$db" 'docker rm -f postgres >/dev/null 2>&1; docker volume rm -f pg-data >/d
   docker run -d --name postgres --restart unless-stopped --network host \
     -e POSTGRES_USER=app -e POSTGRES_PASSWORD=app -e POSTGRES_DB=catalog \
     -v $vol:/var/lib/postgresql postgres:19 \
-    -c shared_buffers=1GB -c effective_cache_size=3GB -c max_connections=200' >/dev/null
+    -c shared_buffers=1GB -c effective_cache_size=3GB -c max_connections=200 \
+    -c min_wal_size=2GB -c max_wal_size=4GB' >/dev/null
 on "$app" "docker run -d --name app --restart unless-stopped --network host $APP_CPUSET \
   -e DATABASE_URL=postgres://app:app@$(priv "$db"):5432/catalog -e POOL_SIZE=${POOL_SIZE:-64} \
   -e ORDER_BATCH=1 -e BATCH_MAX=${BATCH_MAX:-512} -e BATCH_WORKERS=${BATCH_WORKERS:-1} \
