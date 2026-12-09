@@ -70,8 +70,8 @@ hour while they exist.
 |---|---|---|---|
 | 0 | one app server + SQLite | reads: app CPU (103% of its 1 vCPU); writes: SQLite's single writer (app CPU only 32%) | 14,426 / 1,917 |
 | 0 | one app server + Postgres (pool 64) | reads: app CPU (its 1 vCPU) once the pool stopped limiting; writes: the db disk, flushing each commit to the write-ahead log | 28,274 / 1,917 |
-| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step failed on ~100 ms commit stalls every ~30.7 s, since traced to kernel writeback and fixed (see stage 2; capacity not yet re-measured) | 34,692 (same-VM baseline for stage 2) / 6,934 |
-| 2 | stage 1 + an in-memory read cache in the app (`READ_CACHE=1`, 10 s expiry) | reads: 93% served from the cache; at ~70–80k the load generator (sharing app-1) reaches 85–88% of its core, so this layout can't measure much further | **69,773** / (unchanged) |
+| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step failed on ~100 ms commit stalls every ~30.7 s, since traced to kernel writeback and fixed (see stage 2, where writes reach 11,562) | 34,692 (same-VM baseline for stage 2) / 6,934 |
+| 2 | stage 1 + an in-memory read cache in the app (`READ_CACHE=1`, 10 s expiry); db VM writes dirty data after 5 s | reads: 93% served from the cache; at ~70–80k the load generator (sharing app-1) reaches 85–88% of its core. Writes: nothing saturated at 11,562 (CPUs ≤ 34%, disk 26% busy); at 13,296 the pre-generated WAL runs out and new segments stall commits (`IO:WalInitSync`) | **69,773** / **11,562** |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -261,7 +261,15 @@ VMs, first with the kernel's defaults (`vm.dirty_expire_centisecs=3000`,
 
 Confirmed: the stalls were the kernel writing out ~30 s of accumulated table data in one
 burst. Database VMs now get the 5 s settings from cloud-init
-(`/etc/sysctl.d/60-db-writeback.conf`). Write capacity hasn't been re-measured with it yet.
+(`/etc/sysctl.d/60-db-writeback.conf`).
+
+**Write capacity with the fix** (cloud, 2026-12-09; `results/*-s02-write-cap-*`, stage 2
+deploy): **11,562 req/s**, against 6,934 before it and 1,917 in stage 0. p99 stays at
+14–15 ms up to 8,743 req/s; at 11,562 Postgres CPU is ~17%, the app ~29%, the load
+generator ~29%, and the data disk 26% busy. The 13,296 step fails on ~107 ms commits every
+~3 s with `IO:WalInitSync` back in the waits: at ~5 MB/s of WAL the ~1 GB pre-generated for
+reuse runs out and Postgres creates new segments again. That's the fresh database, not the
+design; a larger warm-up (or a database that has been running a while) would go further.
 
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
