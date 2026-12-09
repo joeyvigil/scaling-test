@@ -70,7 +70,8 @@ hour while they exist.
 |---|---|---|---|
 | 0 | one app server + SQLite | reads: app CPU (103% of its 1 vCPU); writes: SQLite's single writer (app CPU only 32%) | 14,426 / 1,917 |
 | 0 | one app server + Postgres (pool 64) | reads: app CPU (its 1 vCPU) once the pool stopped limiting; writes: the db disk, flushing each commit to the write-ahead log | 28,274 / 1,917 |
-| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step fails on slow commits a few seconds after it starts (cause unknown, see below) | (unchanged) / 6,934 |
+| 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step fails on ~100 ms commit stalls that recur every ~30.7 s (see stage 2) | 34,692 (same-VM baseline for stage 2) / 6,934 |
+| 2 | stage 1 + an in-memory read cache in the app (`READ_CACHE=1`, 10 s expiry) | reads: 93% served from the cache; at ~70–80k the load generator (sharing app-1) reaches 85–88% of its core, so this layout can't measure much further | **69,773** / (unchanged) |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -212,8 +213,39 @@ the run, ~1 GB of WAL was written and dropped (a throwaway table, then `CHECKPOI
 - At 6,934 req/s nothing is near a limit: Postgres CPU 16%, app 16%, load generator 20%,
   disk 29% busy.
 - The 9 batches over 50 ms all came 3–9 s after a step started, and grew with the rate
-  (53 ms at 3,000 req/s, 150 ms at 7,974). Two of them failed the 7,974 step. Their slow
-  phase is the commit; why a step's start slows Postgres's commits isn't known yet.
+  (53 ms at 3,000 req/s, 150 ms at 7,974). Two of them failed the 7,974 step. A later
+  180 s run showed they recur every ~30.7 s regardless of steps (see stage 2).
+
+**Stage 2, read cache** (cloud, 2026-12-09; `results/*-s02-*`). The app keeps the encoded
+JSON of `GET /products/{id}` in memory (moka, up to 100,000 products). A successful order
+removes its product, so the app's own orders show immediately; entries expire after 10 s,
+which bounds staleness from changes made elsewhere. Orders always check stock in the
+database. Expiry was chosen from local hit rates at 5,000 reads/s: 1 s 44%, 10 s 65%,
+60 s ~83%.
+
+| Reads, same VMs | Capacity | p50 / p99 at 34,692 req/s | Postgres CPU at 34,692 req/s | Cache hits |
+|---|---|---|---|---|
+| cache off (stage 1) | 34,692 | 1.4 / 12.7 ms | 89% (152% at the failing step) | – |
+| cache on | **69,773** | ~0.7 ms (0.7 / 29.5 at 69,773) | 27% | 92–93% |
+
+- The cache doubled read capacity and took most of the load off Postgres (20–27% CPU at
+  every rate). Cloud hit rates beat local ones because popular products are re-read
+  within 10 s far more often at these rates.
+- At 70–80k req/s the load generator's core was 85–88% busy, so the limit here is partly
+  the test layout (load generator and app share app-1).
+- A handful of cached reads took just over 1 s (max 1,015–1,072 ms), too few to affect
+  p99. A delay of almost exactly 1 s suggests a dropped TCP connection attempt retried
+  after the kernel's 1 s timeout; not investigated.
+- App CPU readings this run were noisy (some over 100% for a 1-CPU app) with 5 s sampling;
+  capacity and Postgres figures are unaffected.
+
+**The 30-second commit stall.** A write run held at 6,000 req/s for 180 s passed (p99
+19.5 ms), but its batches over 50 ms recurred every ~30.7 s through the whole step
+(17:21:38, 17:22:08, 17:22:39, 17:23:10, ...; commits of 90–130 ms). So the stalls earlier
+blamed on step starts were never about step starts: the 30 s steps lined up with this
+period. The period matches Linux's background writeback of dirty file data (written out
+once ~30 s old), which would put a burst of table writes on the data disk alongside the
+WAL. Hypothesis, not yet tested.
 
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
