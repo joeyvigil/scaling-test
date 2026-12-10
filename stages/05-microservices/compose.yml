@@ -1,0 +1,62 @@
+# Stage 5: the app split into gateway, catalog and orders services, each of the last two with
+# its own database. One instance of each, for checking behaviour locally; speed is only
+# meaningful on the cloud VMs. The gateway answers on port 18081, like the other stages.
+#   docker compose up --build -d
+name: scaling-05
+
+x-service: &service
+  build: ../../app
+  image: scaling-catalog
+  cpuset: "0,1"
+  mem_limit: 1g
+  depends_on: [postgres]
+
+services:
+  gateway:
+    <<: *service
+    ports: ["127.0.0.1:${APP_PORT:-18081}:8080"]
+    environment:
+      SERVICE: gateway
+      CATALOG_URLS: http://catalog:8080
+      ORDERS_URLS: http://orders:8080
+
+  catalog:
+    <<: *service
+    environment:
+      SERVICE: catalog
+      DATABASE_URL: postgres://app:app@postgres:5432/catalog
+      POOL_SIZE: "32"
+      READ_CACHE: "${READ_CACHE:-1}"
+      SEED_ROWS: "${SEED_ROWS:-1000000}"
+      DIAG: "${DIAG:-0}"
+
+  orders:
+    <<: *service
+    environment:
+      SERVICE: orders
+      DATABASE_URL: postgres://app:app@postgres:5432/orders
+      CATALOG_URLS: http://catalog:8080
+      POOL_SIZE: "32"
+      DIAG: "${DIAG:-0}"
+
+  postgres:
+    image: postgres:19
+    cpuset: "2"
+    mem_limit: 1g
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: catalog
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=200",
+              "-c", "min_wal_size=2GB", "-c", "max_wal_size=4GB"]
+    configs:
+      - source: orders-db
+        target: /docker-entrypoint-initdb.d/orders.sql
+    volumes: [pg-data:/var/lib/postgresql]
+
+configs:
+  orders-db:
+    content: CREATE DATABASE orders;
+
+volumes:
+  pg-data:

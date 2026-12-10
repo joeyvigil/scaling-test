@@ -19,7 +19,7 @@ n_apps=${APPS:-${#all_apps[@]}}
 apps=("${all_apps[@]:0:n_apps}")
 
 # Stop every app server first, including ones this run doesn't use.
-for app in "${all_apps[@]}"; do on "$app" 'docker rm -f app >/dev/null 2>&1; true'; done
+for app in "${all_apps[@]}"; do on "$app" 'docker rm -f app gateway catalog orders >/dev/null 2>&1; true'; done
 log "starting Postgres on $db"
 on "$db" 'docker rm -f postgres >/dev/null 2>&1; docker volume rm -f pg-data >/dev/null 2>&1
       if mountpoint -q /data; then sudo rm -rf /data/pg; vol=/data/pg; else vol=pg-data; fi

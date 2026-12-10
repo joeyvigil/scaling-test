@@ -7,6 +7,7 @@ edition = "2024"
 axum = "0.8.9"
 deadpool-postgres = "0.15.0"
 deadpool-sqlite = { version = "0.15.0", features = ["rt_tokio_1"] }
+hyper-util = { version = "0.1.22", features = ["client", "client-legacy", "http1", "tokio"] }
 mimalloc = "0.1"
 moka = { version = "0.12.16", features = ["future"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }

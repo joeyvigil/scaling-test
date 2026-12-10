@@ -14,10 +14,14 @@
 //! ASYNC_ORDERS=1 (Postgres only, stage 3) answers POST /orders with 202 and a request id
 //! once the request is durably queued; a background processor places it later, and
 //! GET /orders/{request_id} reports pending, placed or failed. See `pg_accept_batch`.
+//! SERVICE (stage 5, Postgres only) runs one part of the app as its own service: `catalog`,
+//! `orders` or `gateway`, instead of the default `monolith`. See services.rs.
 //! DIAG=1 prints a timing line every second and details of any batch slower than 50 ms
 //! (see `mod diag`).
 //! SQLITE_SYNC is `NORMAL` (default: commits survive an app crash, not a power loss) or
 //! `FULL` (every commit waits for the disk, as Postgres does).
+
+mod services;
 
 use axum::{
     Json, Router,
@@ -74,7 +78,7 @@ struct Product {
     stock: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct NewOrder {
     product_id: i32,
     quantity: i32,
@@ -268,13 +272,24 @@ async fn pg_order_batch(pool: &deadpool_postgres::Pool, orders: &[NewOrder]) -> 
     Ok(placed)
 }
 
-/// The body of a batch, inside the caller's transaction: lock the products in id order,
-/// decide each order, decrement stock once per product, insert the placed orders.
+/// The body of a batch, inside the caller's transaction: reserve stock, then record the
+/// orders. Stage 5 runs the two halves in separate services with separate databases.
 async fn place_in_tx(
     tx: &deadpool_postgres::Transaction<'_>,
     orders: &[NewOrder],
     t: &mut diag::Phases,
 ) -> BatchResult<Order> {
+    let prices = reserve_in_tx(tx, orders, t).await?;
+    record_in_tx(tx, orders, prices, t).await
+}
+
+/// Stock half: lock the products in id order, decide each order in arrival order, decrement
+/// stock once per product. Returns each accepted order's unit price.
+async fn reserve_in_tx(
+    tx: &deadpool_postgres::Transaction<'_>,
+    orders: &[NewOrder],
+    t: &mut diag::Phases,
+) -> BatchResult<i32> {
     let mut ids: Vec<i32> = orders.iter().map(|o| o.product_id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -290,32 +305,47 @@ async fn place_in_tx(
     t.mark("lock");
 
     let mut taken: HashMap<i32, i64> = HashMap::new();
-    let (mut ins_product, mut ins_qty, mut ins_total) = (Vec::new(), Vec::new(), Vec::new());
-    let mut outcomes: Vec<Result<usize, ApiError>> = Vec::with_capacity(orders.len());
-    for o in orders {
-        outcomes.push(match stock.get_mut(&o.product_id) {
+    let outcomes: Vec<Result<i32, ApiError>> = orders
+        .iter()
+        .map(|o| match stock.get_mut(&o.product_id) {
             None => Err(NOT_FOUND),
             Some((_, left)) if *left < o.quantity as i64 => Err(NO_STOCK),
             Some((price, left)) => {
                 *left -= o.quantity as i64;
                 *taken.entry(o.product_id).or_default() += o.quantity as i64;
-                ins_product.push(o.product_id);
-                ins_qty.push(o.quantity);
-                ins_total.push(*price as i64 * o.quantity as i64);
-                Ok(ins_product.len() - 1)
+                Ok(*price)
             }
-        });
-    }
-
-    let mut order_ids: Vec<i64> = Vec::new();
-    if !ins_product.is_empty() {
+        })
+        .collect();
+    if !taken.is_empty() {
         let (dec_ids, dec_qty): (Vec<i32>, Vec<i64>) = taken.into_iter().unzip();
         let dec = tx.prepare_cached(BATCH_DECREMENT).await.map_err(|e| e.to_string())?;
         tx.execute(&dec, &[&dec_ids, &dec_qty]).await.map_err(|e| e.to_string())?;
         t.mark("update");
+    }
+    Ok(outcomes)
+}
+
+/// Orders half: insert the accepted orders in one statement, passing refusals through.
+async fn record_in_tx(
+    tx: &deadpool_postgres::Transaction<'_>,
+    orders: &[NewOrder],
+    prices: Vec<Result<i32, ApiError>>,
+    t: &mut diag::Phases,
+) -> BatchResult<Order> {
+    let (mut product, mut qty, mut total) = (Vec::new(), Vec::new(), Vec::new());
+    for (o, price) in orders.iter().zip(&prices) {
+        if let Ok(price) = price {
+            product.push(o.product_id);
+            qty.push(o.quantity);
+            total.push(*price as i64 * o.quantity as i64);
+        }
+    }
+    let mut ids: Vec<i64> = Vec::new();
+    if !product.is_empty() {
         let next_ids = tx.prepare_cached(BATCH_IDS).await.map_err(|e| e.to_string())?;
-        order_ids = tx
-            .query(&next_ids, &[&(ins_product.len() as i32)])
+        ids = tx
+            .query(&next_ids, &[&(product.len() as i32)])
             .await
             .map_err(|e| e.to_string())?
             .iter()
@@ -323,20 +353,17 @@ async fn place_in_tx(
             .collect();
         t.mark("ids");
         let ins = tx.prepare_cached(BATCH_INSERT).await.map_err(|e| e.to_string())?;
-        tx.execute(&ins, &[&order_ids, &ins_product, &ins_qty, &ins_total])
-            .await
-            .map_err(|e| e.to_string())?;
+        tx.execute(&ins, &[&ids, &product, &qty, &total]).await.map_err(|e| e.to_string())?;
         t.mark("insert");
     }
-
-    Ok(outcomes
+    let mut next = 0;
+    Ok(prices
         .into_iter()
-        .map(|o| {
-            o.map(|i| Order {
-                id: order_ids[i],
-                product_id: ins_product[i],
-                quantity: ins_qty[i],
-                total_cents: ins_total[i],
+        .map(|price| {
+            price.map(|_| {
+                let i = next;
+                next += 1;
+                Order { id: ids[i], product_id: product[i], quantity: qty[i], total_cents: total[i] }
             })
         })
         .collect())
@@ -459,7 +486,26 @@ async fn get_order_request(
     Ok(Json(serde_json::json!({ "request_id": id, "status": status, "order_id": order_id, "error": error })))
 }
 
-async fn pg_setup(url: &str, pool_size: usize, seed_rows: i32) -> deadpool_postgres::Pool {
+const ORDERS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS orders (
+         id          bigserial   PRIMARY KEY,
+         product_id  integer     NOT NULL,
+         quantity    integer     NOT NULL,
+         total_cents bigint      NOT NULL,
+         created_at  timestamptz NOT NULL DEFAULT now());
+     -- Stage 3: requests queued by POST /orders when ASYNC_ORDERS=1.
+     -- status: 0 pending, 1 placed, 2 failed.
+     CREATE TABLE IF NOT EXISTS order_requests (
+         id          bigserial   PRIMARY KEY,
+         product_id  integer     NOT NULL,
+         quantity    integer     NOT NULL,
+         status      smallint    NOT NULL DEFAULT 0,
+         order_id    bigint,
+         error       text,
+         created_at  timestamptz NOT NULL DEFAULT clock_timestamp(),
+         done_at     timestamptz);
+     CREATE INDEX IF NOT EXISTS order_requests_pending ON order_requests (id) WHERE status = 0;";
+
+async fn pg_setup(url: &str, pool_size: usize, seed_rows: i32, service: &str) -> deadpool_postgres::Pool {
     use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
     let cfg: tokio_postgres::Config = url.parse().expect("bad DATABASE_URL");
     let mgr = Manager::from_config(
@@ -480,33 +526,22 @@ async fn pg_setup(url: &str, pool_size: usize, seed_rows: i32) -> deadpool_postg
         }
     };
     // The advisory lock keeps several replicas from seeding at once.
+    client.batch_execute("SELECT pg_advisory_lock(42)").await.expect("lock");
+    if service != "catalog" {
+        client.batch_execute(ORDERS_SCHEMA).await.expect("orders schema");
+    }
+    if service == "orders" {
+        client.batch_execute("SELECT pg_advisory_unlock(42)").await.expect("unlock");
+        return pool;
+    }
     client
         .batch_execute(
-            "SELECT pg_advisory_lock(42);
-             CREATE TABLE IF NOT EXISTS products (
+            "CREATE TABLE IF NOT EXISTS products (
                  id          integer PRIMARY KEY,
                  name        text    NOT NULL,
                  description text    NOT NULL,
                  price_cents integer NOT NULL,
-                 stock       bigint  NOT NULL);
-             CREATE TABLE IF NOT EXISTS orders (
-                 id          bigserial   PRIMARY KEY,
-                 product_id  integer     NOT NULL,
-                 quantity    integer     NOT NULL,
-                 total_cents bigint      NOT NULL,
-                 created_at  timestamptz NOT NULL DEFAULT now());
-             -- Stage 3: requests queued by POST /orders when ASYNC_ORDERS=1.
-             -- status: 0 pending, 1 placed, 2 failed.
-             CREATE TABLE IF NOT EXISTS order_requests (
-                 id          bigserial   PRIMARY KEY,
-                 product_id  integer     NOT NULL,
-                 quantity    integer     NOT NULL,
-                 status      smallint    NOT NULL DEFAULT 0,
-                 order_id    bigint,
-                 error       text,
-                 created_at  timestamptz NOT NULL DEFAULT clock_timestamp(),
-                 done_at     timestamptz);
-             CREATE INDEX IF NOT EXISTS order_requests_pending ON order_requests (id) WHERE status = 0;",
+                 stock       bigint  NOT NULL);",
         )
         .await
         .expect("schema");
@@ -872,10 +907,16 @@ async fn main() {
             .build()
     });
 
+    let service = env::var("SERVICE").unwrap_or_else(|_| "monolith".into());
+    if service != "monolith" {
+        let app = services::router(&service, &url, pool_size, seed_rows, cache).await;
+        return serve(app, &service).await;
+    }
+
     let db = if let Some(path) = url.strip_prefix("sqlite:") {
         Db::Lite(lite_setup(path, pool_size, seed_rows).await)
     } else {
-        let pool = pg_setup(&url, pool_size, seed_rows).await;
+        let pool = pg_setup(&url, pool_size, seed_rows, "monolith").await;
         let batcher = matches!(env::var("ORDER_BATCH").as_deref(), Ok("1" | "true" | "on")).then(|| {
             let max: usize = env::var("BATCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
             let workers: usize = env::var("BATCH_WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -903,6 +944,11 @@ async fn main() {
         .route("/orders/{request_id}", get(get_order_request))
         .with_state(Arc::new(App { db, cache }));
 
+    serve(app, if url.starts_with("sqlite:") { "sqlite" } else { "postgres" }).await;
+}
+
+async fn serve(app: Router, what: &str) {
+    use axum::serve::ListenerExt;
     let port = env::var("PORT").unwrap_or_else(|_| "8080".into());
     // TcpListener::bind queues only 128 connections waiting to be accepted. When a burst of
     // new connections overflows that, the kernel drops them and clients retry after 1 s, 3 s,
@@ -912,6 +958,11 @@ async fn main() {
     socket.set_reuseaddr(true).unwrap();
     socket.bind(format!("0.0.0.0:{port}").parse().unwrap()).unwrap();
     let listener = socket.listen(4096).unwrap();
-    eprintln!("listening on :{port} ({})", if url.starts_with("sqlite:") { "sqlite" } else { "postgres" });
+    // Without TCP_NODELAY the kernel may hold back a small second write (Nagle), which
+    // matters most for the gateway's streamed responses.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
+    eprintln!("listening on :{port} ({what})");
     axum::serve(listener, app).await.unwrap();
 }

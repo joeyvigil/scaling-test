@@ -163,8 +163,13 @@ RUN
   log "fetching results"
   on "$lg" 'cd ~/scaling/results && tar -cz .' | tar -xz -C results
   local dir; dir=$(ls -d results/*-"$label-$scenario" | tail -1)
-  # The app's log covers the whole deployment; with DIAG=1 it has per-second timings.
-  for n in $(names app); do on "$n" 'docker logs app 2>&1' > "$dir/app-$n.log" || true; done
+  # Each container's log covers the whole deployment; with DIAG=1 it has per-second timings.
+  local c
+  for n in $(names app); do
+    for c in $(on "$n" "docker ps --format '{{.Names}}'"); do
+      on "$n" "docker logs $c 2>&1" > "$dir/$c-$n.log" || true
+    done
+  done
   if [[ -n $db ]]; then
     on "$db" 'kill $(cat ~/pgdiag.pid) 2>/dev/null; sleep 1; cd ~ && tar -cz pgdiag-*' | tar -xz -C "$dir"
     log "Postgres waits → $dir/pgdiag-waits.txt, disk → $dir/pgdiag-iostat.txt"
