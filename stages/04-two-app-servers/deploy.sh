@@ -30,6 +30,8 @@ on "$db" 'docker rm -f postgres >/dev/null 2>&1; docker volume rm -f pg-data >/d
     -c min_wal_size=2GB -c max_wal_size=4GB' >/dev/null
 for app in "${apps[@]}"; do
   log "starting the app on $app"
+  # Half-open connections the kernel keeps; the default on a 2 GB VM is 128.
+  on "$app" 'sudo -n sysctl -q -w net.ipv4.tcp_max_syn_backlog=4096'
   on "$app" "docker run -d --name app --restart unless-stopped --network host $APP_CPUSET \
     --ulimit nofile=65536:65536 \
     -e DATABASE_URL=postgres://app:app@$(priv "$db"):5432/catalog -e POOL_SIZE=${POOL_SIZE:-64} \

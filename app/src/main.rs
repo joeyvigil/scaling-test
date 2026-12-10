@@ -904,7 +904,14 @@ async fn main() {
         .with_state(Arc::new(App { db, cache }));
 
     let port = env::var("PORT").unwrap_or_else(|_| "8080".into());
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
+    // TcpListener::bind queues only 128 connections waiting to be accepted. When a burst of
+    // new connections overflows that, the kernel drops them and clients retry after 1 s, 3 s,
+    // ... (stage 4: 1,237 drops when 3,000 opened at once). The kernel caps this at
+    // net.core.somaxconn, 4096 by default.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(format!("0.0.0.0:{port}").parse().unwrap()).unwrap();
+    let listener = socket.listen(4096).unwrap();
     eprintln!("listening on :{port} ({})", if url.starts_with("sqlite:") { "sqlite" } else { "postgres" });
     axum::serve(listener, app).await.unwrap();
 }

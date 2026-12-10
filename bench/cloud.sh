@@ -135,8 +135,31 @@ cmd_bench() {
   fi
   log "syncing bench/ to $lg"
   tar -cz bench | on "$lg" 'rm -rf ~/scaling && mkdir -p ~/scaling/results && tar -xz -C ~/scaling'
-  ssh "${SSH_OPTS[@]}" "bench@$(pub "$lg")" \
-    "cd ~/scaling && env TARGET=$target STATS=${STATS:-ssh} STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'"
+  # The run is detached on the VM and followed from here, so losing this SSH connection
+  # doesn't end it: reconnect and carry on.
+  on "$lg" 'cat > ~/scaling/run.sh' <<RUN
+cd ~/scaling
+env TARGET=$target STATS=${STATS:-ssh} STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'
+echo \$? > run.exit
+RUN
+  on "$lg" 'cd ~/scaling && setsid nohup bash run.sh > run.log 2>&1 < /dev/null &'
+  local rc="" out new seen=0 fails=0
+  while [[ -z $rc ]]; do
+    sleep 5
+    # First line: exit code, if finished (read before the log, so the log is complete).
+    if out=$(on "$lg" "cd ~/scaling && echo \"rc=\$(cat run.exit 2>/dev/null)\" && tail -n +$((seen + 1)) run.log"); then
+      fails=0 rc=${out%%$'\n'*} rc=${rc#rc=}
+      if [[ $out == *$'\n'* ]]; then
+        new=${out#*$'\n'}
+        printf '%s\n' "$new"
+        seen=$((seen + $(wc -l <<<"$new")))
+      fi
+    else
+      fails=$((fails + 1))
+      log "lost contact with $lg, retrying ($fails)"
+      (( fails < 30 )) || { echo "gave up on $lg; the run may still be going there" >&2; return 1; }
+    fi
+  done
   log "fetching results"
   on "$lg" 'cd ~/scaling/results && tar -cz .' | tar -xz -C results
   local dir; dir=$(ls -d results/*-"$label-$scenario" | tail -1)
@@ -146,6 +169,7 @@ cmd_bench() {
     on "$db" 'kill $(cat ~/pgdiag.pid) 2>/dev/null; sleep 1; cd ~ && tar -cz pgdiag-*' | tar -xz -C "$dir"
     log "Postgres waits → $dir/pgdiag-waits.txt, disk → $dir/pgdiag-iostat.txt"
   fi
+  return "$rc"
 }
 
 cmd_ssh() { local n=${1:?name}; shift; ssh -A "${SSH_OPTS[@]}" "bench@$(pub "$n")" "$@"; }

@@ -23,7 +23,18 @@ confirms it.
 | **2** | **+ in-memory read cache, kernel writeback tuned on the db VM** | **69,773** | **11,562** |
 | 3 | + asynchronous orders (`202` once queued, placed in the background) | 69,773 | 6,612 accepted |
 
-**Stage 2 is the recommended configuration** (`bench/cloud.sh deploy 02-read-cache
+Stage 4 runs stage 2's app on two servers behind a load balancer. It uses different VMs and a
+load generator in another region, so compare its rows only with each other:
+
+| Stage 4 | Reads (req/s) | Writes (req/s) |
+|---|---|---|
+| one app server (1 whole core) | 31,250 | 12,441 |
+| two app servers | **61,033** | 14,929 |
+
+A second server roughly doubled reads and did little for writes, which meet in the same
+database.
+
+**On one app server, stage 2 is the recommended configuration** (`bench/cloud.sh deploy 02-read-cache
 postgres`). Stage 3 replies about twice as fast but carries ~40% less write load, because
 its queue lives on the same database and disk it was meant to protect; it stays as a
 measured trade-off (details below). SQLite, measured in stage 0, reached 14,426 reads and
@@ -78,8 +89,8 @@ The Azure Free Trial caps vCPUs at 4 and refuses increases, but that cap is *per
 and 1-vCPU non-burstable sizes exist (an earlier version of this README wrongly said
 scale-out didn't fit). Moving the load generator to a second region makes room:
 
-- **more app servers behind a load balancer**, for reads and availability: built as stage 4
-  (`stages/04-two-app-servers`, `LAYOUT=two-apps`), not measured yet;
+- **more app servers behind a load balancer**, for reads and availability: done, stage 4
+  (`stages/04-two-app-servers`, `LAYOUT=two-apps`);
 - **read replicas**, for database reads and failover;
 - **sharding**, once one database can't take the writes;
 - **a separate queue (e.g. Kafka) or slow downstream work**, the conditions under which
@@ -167,6 +178,7 @@ hour while they exist.
 | 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step failed on ~100 ms commit stalls every ~30.7 s, since traced to kernel writeback and fixed (see stage 2, where writes reach 11,562) | 34,692 (same-VM baseline for stage 2) / 6,934 |
 | 2 | stage 1 + an in-memory read cache in the app (`READ_CACHE=1`, 10 s expiry); db VM writes dirty data after 5 s | reads: 93% served from the cache; at ~70–80k the load generator (sharing app-1) reaches 85–88% of its core. Writes: nothing saturated at 11,562 (CPUs ≤ 34%, disk 26% busy); at 13,296 the pre-generated WAL runs out and new segments stall commits (`IO:WalInitSync`) | **69,773** / **11,562** |
 | 3 | stage 2 + asynchronous orders (`ASYNC_ORDERS=1`): 202 once the request is durably queued in Postgres, placed by a background processor | writes: accepting is the limit, because every order is now written twice (queue insert, then processing and a queue-row update) on the same database and disk; Postgres does ~2× the work per order | (unchanged) / 6,612 accepted (sync on the same VMs: 11,562) |
+| 4 | stage 2's app on two 1-vCPU servers behind an Azure load balancer (other VMs, load from another region: compare within the stage) | reads: p99 tail at ~38,000 req/s per server, cause not found (cores 71–80% busy); writes: WAL-segment stalls, which now also block the other server through row locks | 61,033 / 14,929 (one server: 31,250 / 12,441) |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -330,7 +342,8 @@ database. Expiry was chosen from local hit rates at 5,000 reads/s: 1 s 44%, 10 s
   the test layout (load generator and app share app-1).
 - A handful of cached reads took just over 1 s (max 1,015–1,072 ms), too few to affect
   p99. A delay of almost exactly 1 s suggests a dropped TCP connection attempt retried
-  after the kernel's 1 s timeout; not investigated.
+  after the kernel's 1 s timeout. Stage 4 later found the app's queue for new connections
+  held only 128, a likely cause.
 - App CPU readings this run were noisy (some over 100% for a 1-CPU app) with 5 s sampling;
   capacity and Postgres figures are unaffected.
 
@@ -398,6 +411,44 @@ batch logic and marks each placed or failed in the same transaction; `GET
   requests were placed exactly once after restart and stock totals matched. 49 of them were
   committed but their `202` never reached the client: a retrying client would order twice,
   the case idempotency keys exist for (not implemented).
+
+**Stage 4, two app servers** (cloud, 2026-12-10; `results/*-s04b-*` reads, `*-s04c-*`
+writes). `LAYOUT=two-apps`: `app-1` and `app-2` (`Standard_F1als_v7`, one whole core each) and
+`db-1` (`Standard_D2als_v7`) in eastus behind a private Azure load balancer, load from a
+4-vCPU VM in eastus2, ~5 ms away. Same VMs, fresh database per run, one run each. Steps grow
+1.25× (reads) and 1.2× (writes), so each capacity is only known to within one step.
+
+| | One app server | Two app servers |
+|---|---|---|
+| read capacity | 31,250 (39,062: p99 56 ms) | **61,033** (76,291: p99 76 ms) |
+| read p50 / p99 at 31,250 req/s | 5.2 / 35.2 ms | p99 6.3 ms |
+| cache hits over the run | 83% | 79% on each |
+| Postgres CPU at ~39,000 reads/s | 12% | 32% |
+| write capacity | 12,441 (14,929: p99 110 ms) | 14,929 (17,914: p99 130 ms) |
+| write p99 at 10,368 req/s | 14.9 ms | 19.6 ms |
+| Postgres row-lock waits (share of samples) | none seen | 33% |
+
+- **Reads roughly doubled.** The load balancer split them evenly. Each server fills its own
+  cache, so the database sees more misses at the same total rate.
+- **What limits reads isn't known.** Both setups fail at ~38,000 req/s per server, with the
+  median still at 5 ms and only the slowest few percent late. With two servers the cores
+  were 71–80% busy at that point and never saturated for a second, with the kernel
+  (system and network) using more of them than the app. One candidate is each step opening
+  2,000 new connections: in a 30 s step, a third of a second of late requests is 1%.
+- **Writes gained one step at most**, from one run each, at a higher p99. Both setups fail
+  on ~112 ms commits every 2–3 s, which look like the fresh database creating WAL segments
+  again (stage 2). With two servers those stalls spread: while one server's batch waits to
+  commit, the other's waits ~115 ms for the same popular products' rows.
+- **The app's connection queue was too short.** In the first attempt (`results/*-s04-apps1-read`,
+  3,000 connections opened at once) the kernel dropped 1,237 connection attempts because
+  the app's listen backlog was 128; 40,000 req/s gave p99 239 ms. With 4,096 (and 2,000
+  connections) there were no further drops, and 39,062 req/s gave 56 ms.
+- **New trade-off:** an order clears its product only from the cache of the server that took
+  it. The other keeps showing the old stock until its copy expires, up to 10 s. Orders
+  still check the database: locally, 40 orders over both servers against stock 3 gave
+  exactly 3 successes.
+- These reads can't be compared with stage 2's 69,773: there the load generator ran on the
+  app's own VM, so requests never crossed a network.
 
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
