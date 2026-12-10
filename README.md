@@ -23,16 +23,20 @@ confirms it.
 | **2** | **+ in-memory read cache, kernel writeback tuned on the db VM** | **69,773** | **11,562** |
 | 3 | + asynchronous orders (`202` once queued, placed in the background) | 69,773 | 6,612 accepted |
 
-Stage 4 runs stage 2's app on two servers behind a load balancer. It uses different VMs and a
-load generator in another region, so compare its rows only with each other:
+Stages 4 and 5 use other VMs (two app servers with one whole core each, the same database
+size) and a load generator in another region, so compare these rows only with each other:
 
-| Stage 4 | Reads (req/s) | Writes (req/s) |
+| Stages 4–5 | Reads (req/s) | Writes (req/s) |
 |---|---|---|
-| one app server (1 whole core) | 31,250 | 12,441 |
-| two app servers | **61,033** | 14,929 |
+| one app server | 38,145–47,681 | – |
+| **two app servers, whole app on each** (stage 4) | **116,407** | **11,942** |
+| same two servers, split into services behind a gateway (stage 5) | 38,145 | 9,952 |
+| same, without the gateway | 93,126 | 9,952 |
 
-A second server roughly doubled reads and did little for writes, which meet in the same
-database.
+A second server scales reads about linearly and does nothing for writes, which meet in the
+same database. Splitting the app into microservices on the same hardware cut reads to a
+third, almost all of it the gateway's extra hop, and made stock and orders drift apart when
+a service crashed.
 
 **On one app server, stage 2 is the recommended configuration** (`bench/cloud.sh deploy 02-read-cache
 postgres`). Stage 3 replies about twice as fast but carries ~40% less write load, because
@@ -58,9 +62,13 @@ generator's core was 85–88% busy.
 - **Textbook patterns need measuring.** A single SQLite writer, partitioned batch workers
   and asynchronous orders all sounded like wins and weren't, here. Each is recorded with
   the reason.
-- **Measure the measurement.** A tight `docker stats` loop tripled p95 latency, and a
-  15-second warm-up made every first step look slow. Both were caught only by testing the
-  benchmark itself.
+- **Measure the measurement.** A tight `docker stats` loop tripled p95 latency, a
+  15-second warm-up made every first step look slow, and in stage 4 too many connections
+  plus a sampler on a one-core server hid half of its read capacity. All were caught only
+  by testing the benchmark itself.
+- **At the top, serving small reads is mostly network work.** With a core full, about 70%
+  of it was the kernel moving packets. That's why an extra hop (a gateway, a service call)
+  costs far more than the few lines of code it runs.
 - **Find the cause before fixing.** The "~200 ms stall" was blamed in turn on the
   sampler, the load generator, step starts and the app; per-phase timing in the app
   (`DIAG=1`), Postgres wait events (`PGWAITS=1`) and per-second disk stats eventually
@@ -91,6 +99,7 @@ scale-out didn't fit). Moving the load generator to a second region makes room:
 
 - **more app servers behind a load balancer**, for reads and availability: done, stage 4
   (`stages/04-two-app-servers`, `LAYOUT=two-apps`);
+- **microservices**: done, stage 5 (`stages/05-microservices`);
 - **read replicas**, for database reads and failover;
 - **sharding**, once one database can't take the writes;
 - **a separate queue (e.g. Kafka) or slow downstream work**, the conditions under which
@@ -123,7 +132,8 @@ and raises it by 1.4× per step until a step misses the target:
 - achieved rate below 95% of the offered rate.
 
 **Capacity** is the last rate that passed. A run first warms up for 60 s at the starting
-rate; during each step the benchmark samples CPU per container every 5 s and the load
+rate; during each step the benchmark samples CPU (per container locally, per VM in the
+cloud) and the load
 generator's core every second, which is how a stage's bottleneck gets identified. `PGWAITS=1` also records Postgres
 wait events and disk stats; `DIAG=1` makes the app log per-second timings.
 
@@ -165,7 +175,7 @@ bench/cloud.sh bench s02 write
 bench/cloud.sh down                             # destroy everything: stop paying
 ```
 
-Results land in `results/` as with local runs, with per-container CPU from the app and
+Results land in `results/` as with local runs, with whole-VM CPU from the app and
 database VMs. **Always run `down` at the end of a session**: the VMs cost credit by the
 hour while they exist.
 
@@ -178,7 +188,8 @@ hour while they exist.
 | 1 | stage 0 Postgres + orders committed in batches (`ORDER_BATCH=1`, 1 worker); Postgres on an uncached data disk with `min_wal_size=2GB` | writes: nothing saturated at 6,934 (all CPUs under 21%, disk 29% busy); the next step failed on ~100 ms commit stalls every ~30.7 s, since traced to kernel writeback and fixed (see stage 2, where writes reach 11,562) | 34,692 (same-VM baseline for stage 2) / 6,934 |
 | 2 | stage 1 + an in-memory read cache in the app (`READ_CACHE=1`, 10 s expiry); db VM writes dirty data after 5 s | reads: 93% served from the cache; at ~70–80k the load generator (sharing app-1) reaches 85–88% of its core. Writes: nothing saturated at 11,562 (CPUs ≤ 34%, disk 26% busy); at 13,296 the pre-generated WAL runs out and new segments stall commits (`IO:WalInitSync`) | **69,773** / **11,562** |
 | 3 | stage 2 + asynchronous orders (`ASYNC_ORDERS=1`): 202 once the request is durably queued in Postgres, placed by a background processor | writes: accepting is the limit, because every order is now written twice (queue insert, then processing and a queue-row update) on the same database and disk; Postgres does ~2× the work per order | (unchanged) / 6,612 accepted (sync on the same VMs: 11,562) |
-| 4 | stage 2's app on two 1-vCPU servers behind an Azure load balancer (other VMs, load from another region: compare within the stage) | reads: p99 tail at ~38,000 req/s per server, cause not found (cores 71–80% busy); writes: WAL-segment stalls, which now also block the other server through row locks | 61,033 / 14,929 (one server: 31,250 / 12,441) |
+| 4 | stage 2's app on two 1-vCPU servers behind an Azure load balancer (other VMs, load from another region) | reads: app server CPU, ~70% of it kernel networking; writes: WAL-segment stalls, which also block the other server through row locks | **116,407** / 11,942 (one server: 38,145–47,681 / –) |
+| 5 | stage 4's hardware with the app split into gateway, catalog and orders services, two databases | reads: app server CPU, spent three times over on network hops; writes: the same WAL stalls, reached one step earlier | 38,145 / 9,952 (no gateway: 93,126 / 9,952) |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -412,43 +423,86 @@ batch logic and marks each placed or failed in the same transaction; `GET
   committed but their `202` never reached the client: a retrying client would order twice,
   the case idempotency keys exist for (not implemented).
 
-**Stage 4, two app servers** (cloud, 2026-12-10; `results/*-s04b-*` reads, `*-s04c-*`
-writes). `LAYOUT=two-apps`: `app-1` and `app-2` (`Standard_F1als_v7`, one whole core each) and
-`db-1` (`Standard_D2als_v7`) in eastus behind a private Azure load balancer, load from a
-4-vCPU VM in eastus2, ~5 ms away. Same VMs, fresh database per run, one run each. Steps grow
-1.25× (reads) and 1.2× (writes), so each capacity is only known to within one step.
+**Stage 4, two app servers** (cloud, 2026-12-10; `results/*-s05-mono*`). `LAYOUT=two-apps`:
+`app-1` and `app-2` (`Standard_F1als_v7`, one whole core each) and `db-1`
+(`Standard_D2als_v7`) in eastus behind a private Azure load balancer, load from a 4-vCPU VM
+in eastus2, ~5 ms away. Steps grow 1.25× (reads) and 1.2× (writes), so a capacity is only
+known to within one step.
 
-| | One app server | Two app servers |
+| | One app server (4 runs) | Two app servers (1 run) |
 |---|---|---|
-| read capacity | 31,250 (39,062: p99 56 ms) | **61,033** (76,291: p99 76 ms) |
-| read p50 / p99 at 31,250 req/s | 5.2 / 35.2 ms | p99 6.3 ms |
-| cache hits over the run | 83% | 79% on each |
-| Postgres CPU at ~39,000 reads/s | 12% | 32% |
-| write capacity | 12,441 (14,929: p99 110 ms) | 14,929 (17,914: p99 130 ms) |
-| write p99 at 10,368 req/s | 14.9 ms | 19.6 ms |
-| Postgres row-lock waits (share of samples) | none seen | 33% |
+| read capacity | 38,145 in three, 47,681 in one | **116,407** |
+| most reads served per second, overloaded | 47,106–50,697 | 121,312 |
+| read p99 at 38,145 req/s | 6.8–7.6 ms | 6.5 ms |
+| app server CPU at the limit (whole VM) | 100% | 99% and 94% |
+| write capacity | not re-measured | 11,942 |
 
-- **Reads roughly doubled.** The load balancer split them evenly. Each server fills its own
-  cache, so the database sees more misses at the same total rate.
-- **What limits reads isn't known.** Both setups fail at ~38,000 req/s per server, with the
-  median still at 5 ms and only the slowest few percent late. With two servers the cores
-  were 71–80% busy at that point and never saturated for a second, with the kernel
-  (system and network) using more of them than the app. One candidate is each step opening
-  2,000 new connections: in a 30 s step, a third of a second of late requests is 1%.
-- **Writes gained one step at most**, from one run each, at a higher p99. Both setups fail
-  on ~112 ms commits every 2–3 s, which look like the fresh database creating WAL segments
-  again (stage 2). With two servers those stalls spread: while one server's batch waits to
-  commit, the other's waits ~115 ms for the same popular products' rows.
-- **The app's connection queue was too short.** In the first attempt (`results/*-s04-apps1-read`,
-  3,000 connections opened at once) the kernel dropped 1,237 connection attempts because
-  the app's listen backlog was 128; 40,000 req/s gave p99 239 ms. With 4,096 (and 2,000
-  connections) there were no further drops, and 39,062 req/s gave 56 ms.
+- **Reads scale about linearly.** More than double, because the two VMs aren't equal:
+  `app-2` served up to ~68,000 reads/s and `app-1`, the one in the single-server runs,
+  ~52,000.
+- **The limit is the app servers' CPU**, and about 70% of it is the kernel's network
+  handling, not the app's own code. The database was at 18%.
+- **Writes don't scale with app servers.** They fail on ~112 ms commits every 2–3 s, which
+  look like the fresh database creating WAL segments again (stage 2). Those stalls now
+  spread: while one server's batch waits to commit, the other's waits ~115 ms for the same
+  popular products' rows.
+- **The app's connection queue was too short.** In the very first attempt
+  (`results/*-s04-apps1-read`, 3,000 connections opened at once) the kernel dropped 1,237
+  connection attempts because the app's listen backlog was 128. It is now 4,096.
 - **New trade-off:** an order clears its product only from the cache of the server that took
   it. The other keeps showing the old stock until its copy expires, up to 10 s. Orders
   still check the database: locally, 40 orders over both servers against stock 3 gave
   exactly 3 successes.
 - These reads can't be compared with stage 2's 69,773: there the load generator ran on the
   app's own VM, so requests never crossed a network.
+
+**How the benchmark hid half of that.** A first session the same day
+(`results/*-s04b-*`, `*-s04c-*`) gave 31,250 reads/s with one server and 61,033 with two,
+with cores only 71–80% busy and no cause found. Recording each request's start time ruled
+out the suspected cause (slow requests clustering at the start of a step) and found two
+real ones, both in the benchmark:
+
+| One server | p99 |
+|---|---|
+| 39,062 reads/s, 2,000 connections | 59 and 110 ms |
+| 39,062 reads/s, 500 connections | 6.7 and 6.8 ms |
+| 30,516 reads/s, 500 connections, `docker stats` over SSH every 5 s | 56.7 ms |
+| 30,516 reads/s, 500 connections, no sampling | 6.5 ms |
+
+`STATS=ssh` now reads whole-machine CPU over one lasting connection instead. Stages 0–3
+used the old sampler on a VM the load generator shared, so their read figures may be low
+for the same reason.
+
+**Stage 5, microservices** (cloud, 2026-12-10; `results/*-s05-*`, one run each). Same VMs as
+stage 4. The app is split into a catalog service (products, stock, the read cache) and an
+orders service, each with its own database, plus a gateway as the single entry point. To
+give the split a fair chance, both VMs run every service (same CPU, same number of database
+connections), all versions share the same stock and order code, and the orders service
+reserves stock for a whole batch in one call.
+
+| Two app servers | Monolith | Services + gateway | Services, no gateway |
+|---|---|---|---|
+| read capacity | **116,407** | 38,145 | 93,126 |
+| most reads served per second | 121,312 | 40,268 | 115,195 |
+| write capacity | **11,942** | 9,952 | 9,952 |
+| write p50 / p99 at 9,952 req/s | 21.3 / 30.4 ms | 23.3 / 34.2 ms | 21.5 / 30.8 ms |
+| app servers' CPU at 9,952 writes/s | 12–15% | 35–37% | 15–16% |
+| database CPU at 9,952 writes/s | 26% | 37% | 38% |
+
+- **The gateway is what costs reads.** Every read becomes two requests, received, sent on,
+  answered and passed back, on cores that already spend most of their time on networking.
+  Without it, reads run the same code as the monolith and served within 5% as many.
+- **Writes cost more CPU than time.** A batch needs a network call and a second commit
+  (~7 ms), but at moderate load that barely shows in latency, probably because the stock
+  rows are locked for less time, so batches wait less on each other. All three versions fail on the same
+  WAL stalls, so the one-step difference in capacity could be noise.
+- **Crashes lose track of stock.** Killing the order-taking process 5 times under load,
+  locally: the monolith's stock and orders still matched exactly; the services had 63 units
+  of stock reserved for orders that don't exist, because a crash can land between the two
+  databases. Fixing that needs a saga or outbox, which would add more writes.
+- What this doesn't measure is what services are for: teams deploying independently,
+  scaling or isolating parts separately. Here both services were scaled together, and the
+  services are small; with heavier work per request the hop would matter less.
 
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the

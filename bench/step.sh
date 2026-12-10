@@ -16,7 +16,9 @@
 #                                   enough after a fresh 1M-row load: the first step's
 #                                   p99 came out 3-5x high)
 #   SLO_MS=50 MAX_ERR=0.01          the latency/error target
-#   CONNECTIONS=512                 oha connection cap (must exceed rate x latency)
+#   CONNECTIONS=512                 oha connection cap (must exceed rate x latency, but far
+#                                   too many distorts: one server at 39,062 reads/s gave
+#                                   p99 7 ms with 500 connections, 59-110 ms with 2,000)
 #   LOADGEN_CPU=                    pin oha to these CPUs (taskset), when set
 #   STATS_INTERVAL=5                seconds between `docker stats` samples (each sample
 #                                   spawns processes; a tight loop was itself a suspect
@@ -24,7 +26,7 @@
 #   STATS=docker                    sample `docker stats` for containers whose name matches
 #   STATS_FILTER=scaling            (STATS=none turns sampling off)
 #   STATS=ssh STATS_HOSTS="app-1=10.0.1.4 db-1=10.0.1.5"
-#                                   sample `docker stats` on other machines over SSH
+#                                   sample whole-machine CPU on other machines over SSH
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -73,6 +75,14 @@ else
   args+=(-m POST -T application/json -Z "$OUT/load/orders.txt")
   url="$TARGET/orders"
 fi
+# Runs on each STATS_HOSTS machine for STATS=ssh: whole-machine busy % once a second, as
+# "app-1/vm 87% -" lines, using only shell built-ins over one lasting connection. This used
+# to log in and run `docker stats` every few seconds; on a 1-vCPU app server that alone took
+# p99 from 6.5 to 57 ms at 30,516 reads/s (stage 5).
+REMOTE_CPU='read -r _ a b c d e f g h _ </proc/stat; t=$((a+b+c+d+e+f+g+h)); i=$((d+e))
+while sleep 1; do read -r _ a b c d e f g h _ </proc/stat; T=$((a+b+c+d+e+f+g+h)); I=$((d+e))
+echo "$0/vm $((T>t ? 100*(T-t-I+i)/(T-t) : 0))% -" || exit; t=$T; i=$I; done'
+
 # Busy % of the load generator's core (LOADGEN_CPU when it is a single CPU, else the whole
 # machine), once a second, as "loadgen/cpuN 87.0% -" lines in the step's stats file. If
 # this nears 100% the load generator, not the target, may be what limits the step.
@@ -116,11 +126,8 @@ while :; do
   elif [[ $STATS == ssh ]]; then
     for h in $STATS_HOSTS; do
       name=${h%%=*} ip=${h#*=}
-      ( while :; do
-          ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "bench@$ip" \
-            "docker stats --no-stream --format '$name/$fmt'" >>"$stats_file" 2>/dev/null || sleep 1
-          sleep "$STATS_INTERVAL"
-        done ) &
+      ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "bench@$ip" \
+        "timeout 900 bash -c '$REMOTE_CPU' $name" >>"$stats_file" 2>/dev/null &
       samplers+=($!)
     done
   fi
