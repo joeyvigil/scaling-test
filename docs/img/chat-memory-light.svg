@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 372" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title>Line chart of server memory against open chat connections. With a 4 KB buffer memory grows slowly to 1,683 MB at 100,000 connections. With the default 128 KB buffer it is already 1,221 MB at 5,000.</title><defs><marker id="e-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#666666"/></marker><marker id="s-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#666666"/></marker><marker id="e-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#257de0"/></marker><marker id="s-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#257de0"/></marker><marker id="e-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#f47230"/></marker><marker id="s-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#f47230"/></marker></defs><rect width="640" height="372" fill="#ffffff"/><text x="16" y="30" font-size="18" fill="#191919" text-anchor="start" font-weight="600">Server memory as people connect</text>
+<text x="16" y="52" font-size="14" fill="#666666" text-anchor="start" font-weight="400">One chat server with one core and 2 GB of memory</text>
+<line x1="78" y1="330.0" x2="610" y2="330.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="70" y="334.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">0</text>
+<line x1="78" y1="270.0" x2="610" y2="270.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="70" y="274.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">500</text>
+<line x1="78" y1="210.0" x2="610" y2="210.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="70" y="214.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">1,000</text>
+<line x1="78" y1="150.0" x2="610" y2="150.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="70" y="154.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">1,500 MB</text>
+<line x1="78" y1="102.84" x2="610" y2="102.84" stroke="#666666" stroke-width="1.5"/>
+<text x="610" y="95.84" font-size="13" fill="#666666" text-anchor="end" font-weight="400">all the memory there is: 1,893 MB</text>
+<polyline points="78.0,262.7 119.4,253.4 181.6,229.3 285.2,193.7 388.8,161.4 492.4,128.0" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="119.4" cy="253.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="181.6" cy="229.3" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="285.2" cy="193.7" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="388.8" cy="161.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="492.4" cy="128.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<polyline points="78.0,257.0 98.7,183.0" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="98.7" cy="183.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="110.711712" y="171.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">Default 128 KB buffer:</text>
+<text x="110.711712" y="189.0" font-size="14" fill="#191919" text-anchor="start" font-weight="400">crashed before 10,000</text>
+<text x="334.928" y="218.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">With a 4 KB buffer:</text>
+<text x="334.928" y="236.0" font-size="14" fill="#191919" text-anchor="start" font-weight="400">held 100,000, crashed before 125,000</text>
+<text x="78.0" y="352" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">0</text>
+<text x="181.6" y="352" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">25,000</text>
+<text x="285.2" y="352" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">50,000</text>
+<text x="388.8" y="352" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">75,000</text>
+<text x="492.4" y="352" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">100,000</text>
+<text x="596.0" y="352" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">125,000</text>
+</svg>

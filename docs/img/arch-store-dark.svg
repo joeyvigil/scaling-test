@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title>Architecture of stage 2. Clients send reads and orders to one app server. A read cache answers 93% of reads; the rest go to Postgres. An order batcher saves many orders to Postgres in one commit. Postgres writes to its own uncached disk.</title><defs><marker id="e-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#9c9c9c"/></marker><marker id="s-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#9c9c9c"/></marker><marker id="e-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#338ced"/></marker><marker id="s-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#338ced"/></marker><marker id="e-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#e76624"/></marker><marker id="s-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#e76624"/></marker></defs><rect width="720" height="300" fill="#0d1117"/><rect x="16" y="108" width="100" height="84" rx="8" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<text x="66.0" y="137.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Clients</text>
+<text x="66.0" y="155.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">reads</text>
+<text x="66.0" y="173.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">and orders</text>
+<rect x="164" y="20" width="232" height="260" rx="12" fill="#10151c" stroke="#262c36" stroke-width="1.5"/>
+<text x="178" y="42" font-size="13" fill="#9c9c9c" text-anchor="start" font-weight="400">App server: 1 core</text>
+<rect x="182" y="56" width="196" height="88" rx="8" fill="#12294a" stroke="#338ced" stroke-width="1.5"/>
+<text x="280.0" y="87.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Read cache</text>
+<text x="280.0" y="105.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">popular products in</text>
+<text x="280.0" y="123.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">memory, for 10 s</text>
+<rect x="182" y="170" width="196" height="88" rx="8" fill="#12294a" stroke="#338ced" stroke-width="1.5"/>
+<text x="280.0" y="201.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Order batcher</text>
+<text x="280.0" y="219.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">orders that arrive together</text>
+<text x="280.0" y="237.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">are saved together</text>
+<rect x="512" y="20" width="192" height="260" rx="12" fill="#10151c" stroke="#262c36" stroke-width="1.5"/>
+<text x="526" y="42" font-size="13" fill="#9c9c9c" text-anchor="start" font-weight="400">Database server: 2 vCPUs</text>
+<rect x="532" y="76" width="152" height="72" rx="8" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<text x="608.0" y="108.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Postgres</text>
+<text x="608.0" y="126.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">checks stock</text>
+<path d="M532,195 A76.0,9 0 0 1 684,195 V253 A76.0,9 0 0 1 532,253 Z" fill="#12294a" stroke="#338ced" stroke-width="1.5"/>
+<path d="M532,195 A76.0,9 0 0 0 684,195" fill="none" stroke="#338ced" stroke-width="1.5"/>
+<text x="608.0" y="226.5" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Own disk</text>
+<text x="608.0" y="244.5" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">no host cache</text>
+<path d="M116,136 L140,136 L140,100 L178,100" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<path d="M116,164 L140,164 L140,214 L178,214" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<path d="M378,100 L528,100" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<text x="454" y="90" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">7% of reads</text>
+<path d="M378,214 L424,214 L424,128 L528,128" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<text x="432" y="168" font-size="13" fill="#9c9c9c" text-anchor="start" font-weight="400">one save</text>
+<text x="432" y="185" font-size="13" fill="#9c9c9c" text-anchor="start" font-weight="400">per batch</text>
+<path d="M608,148 L608,184" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+</svg>

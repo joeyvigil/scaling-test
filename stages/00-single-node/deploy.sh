@@ -1,7 +1,7 @@
 # Stage 0 on cloud VMs. Sourced by `bench/cloud.sh deploy 00-single-node PROFILE`,
 # which provides on/priv/names/APP_CPUSET and expects TARGET to be set.
 # POOL_SIZE overrides the app's database connection pool (default 8 SQLite, 64 Postgres:
-# 16 limited reads to ~10k req/s, see README). SQLITE_SYNC=NORMAL|FULL picks SQLite's
+# 16 limited reads to ~10k req/s, see docs/findings.md). SQLITE_SYNC=NORMAL|FULL picks SQLite's
 # commit durability (default NORMAL; FULL waits for the disk on every commit, like Postgres).
 #   sqlite:   app-1 runs the app with a local SQLite file (db-1 sits idle)
 #   postgres: app-1 runs the app, db-1 runs Postgres

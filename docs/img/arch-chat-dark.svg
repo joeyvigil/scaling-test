@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 250" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title>Architecture of stage 6. A sender's message goes to the chat server, is saved to Postgres together with others, and only then is delivered to everyone connected to the room.</title><defs><marker id="e-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#9c9c9c"/></marker><marker id="s-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#9c9c9c"/></marker><marker id="e-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#338ced"/></marker><marker id="s-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#338ced"/></marker><marker id="e-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#e76624"/></marker><marker id="s-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#e76624"/></marker></defs><rect width="720" height="250" fill="#0d1117"/><rect x="16" y="36" width="148" height="60" rx="8" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<text x="90.0" y="71.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Sender</text>
+<rect x="16" y="154" width="148" height="60" rx="8" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<text x="90.0" y="180.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Room members</text>
+<text x="90.0" y="198.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">including the sender</text>
+<rect x="240" y="16" width="236" height="218" rx="12" fill="#10151c" stroke="#262c36" stroke-width="1.5"/>
+<text x="254" y="38" font-size="13" fill="#9c9c9c" text-anchor="start" font-weight="400">Chat server: 1 core, 2 GB</text>
+<rect x="258" y="48" width="200" height="70" rx="8" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<text x="358.0" y="79.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Batcher</text>
+<text x="358.0" y="97.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">messages saved together</text>
+<rect x="258" y="146" width="200" height="70" rx="8" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<text x="358.0" y="177.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Rooms, in memory</text>
+<text x="358.0" y="195.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">who is connected where</text>
+<path d="M576,49 A64.0,9 0 0 1 704,49 V119 A64.0,9 0 0 1 576,119 Z" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<path d="M576,49 A64.0,9 0 0 0 704,49" fill="none" stroke="#474f5a" stroke-width="1.5"/>
+<text x="640.0" y="86.5" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Postgres</text>
+<text x="640.0" y="104.5" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">every message</text>
+<path d="M164,66 L254,66" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<text x="202" y="57" font-size="13" fill="#efefef" text-anchor="middle" font-weight="400">1. send</text>
+<path d="M458,83 L572,83" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<text x="524" y="74" font-size="13" fill="#efefef" text-anchor="middle" font-weight="400">2. save</text>
+<path d="M358,118 L358,142" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<text x="368" y="136" font-size="13" fill="#9c9c9c" text-anchor="start" font-weight="400">saved</text>
+<path d="M258,184 L168,184" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<text x="202" y="175" font-size="13" fill="#efefef" text-anchor="middle" font-weight="400">3. deliver</text>
+</svg>

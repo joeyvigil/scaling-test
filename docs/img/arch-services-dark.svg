@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 320" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title>Architecture of stage 5. A gateway forwards reads to a catalog service with its own products database, and orders to an orders service with its own orders database. The orders service first asks the catalog to reserve stock, then saves the order. A crash between the two leaves stock reserved with no order.</title><defs><marker id="e-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#9c9c9c"/></marker><marker id="s-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#9c9c9c"/></marker><marker id="e-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#338ced"/></marker><marker id="s-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#338ced"/></marker><marker id="e-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#e76624"/></marker><marker id="s-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#e76624"/></marker></defs><rect width="720" height="320" fill="#0d1117"/><rect x="16" y="128" width="92" height="64" rx="8" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<text x="62.0" y="165.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Clients</text>
+<rect x="156" y="120" width="112" height="80" rx="8" fill="#12294a" stroke="#338ced" stroke-width="1.5"/>
+<text x="212.0" y="156.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Gateway</text>
+<text x="212.0" y="174.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">extra hop</text>
+<rect x="352" y="40" width="160" height="80" rx="8" fill="#12294a" stroke="#338ced" stroke-width="1.5"/>
+<text x="432.0" y="67.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Catalog service</text>
+<text x="432.0" y="85.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">products, stock</text>
+<text x="432.0" y="103.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">read cache</text>
+<rect x="352" y="208" width="160" height="80" rx="8" fill="#12294a" stroke="#338ced" stroke-width="1.5"/>
+<text x="432.0" y="244.0" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Orders service</text>
+<text x="432.0" y="262.0" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">order batcher</text>
+<path d="M584,49 A60.0,9 0 0 1 704,49 V111 A60.0,9 0 0 1 584,111 Z" fill="#161b22" stroke="#474f5a" stroke-width="1.5"/>
+<path d="M584,49 A60.0,9 0 0 0 704,49" fill="none" stroke="#474f5a" stroke-width="1.5"/>
+<text x="644.0" y="82.5" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Products</text>
+<text x="644.0" y="100.5" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">database</text>
+<path d="M584,217 A60.0,9 0 0 1 704,217 V279 A60.0,9 0 0 1 584,279 Z" fill="#12294a" stroke="#338ced" stroke-width="1.5"/>
+<path d="M584,217 A60.0,9 0 0 0 704,217" fill="none" stroke="#338ced" stroke-width="1.5"/>
+<text x="644.0" y="250.5" font-size="14" fill="#efefef" text-anchor="middle" font-weight="600">Orders</text>
+<text x="644.0" y="268.5" font-size="13" fill="#9c9c9c" text-anchor="middle" font-weight="400">database</text>
+<path d="M108,160 L152,160" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<path d="M268,146 L304,146 L304,80 L348,80" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<text x="296" y="108" font-size="13" fill="#9c9c9c" text-anchor="end" font-weight="400">reads</text>
+<path d="M268,174 L304,174 L304,248 L348,248" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<text x="296" y="222" font-size="13" fill="#9c9c9c" text-anchor="end" font-weight="400">orders</text>
+<path d="M432,208 L432,124" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-orange)"/>
+<text x="422" y="168" font-size="13" fill="#efefef" text-anchor="end" font-weight="400">1. reserve stock</text>
+<path d="M512,80 L580,80" fill="none" stroke="#9c9c9c" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-soft)"/>
+<path d="M512,248 L580,248" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" marker-end="url(#e-orange)"/>
+<text x="546" y="238" font-size="13" fill="#efefef" text-anchor="middle" font-weight="400">2. save</text>
+<text x="446" y="160" font-size="13" fill="#efefef" text-anchor="start" font-weight="400">A crash between 1 and 2 leaves</text>
+<text x="446" y="178" font-size="13" fill="#efefef" text-anchor="start" font-weight="400">stock reserved for no order</text>
+</svg>

@@ -19,7 +19,7 @@ write_files:
   # at /data, where the stage deploy scripts keep Postgres's data.
   # Write dirty file data after 5 s (checked every 1 s) instead of the default 30 s (checked
   # every 5 s). With the default, a burst of table writes hit the data disk every ~30 s and
-  # commits behind it stalled 50-140 ms; small frequent writes don't (README, stage 2).
+  # commits behind it stalled 50-140 ms; small frequent writes don't (docs/findings.md, stage 2).
   - path: /etc/sysctl.d/60-db-writeback.conf
     content: |
       vm.dirty_expire_centisecs = 500

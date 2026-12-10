@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 292" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title>Bar chart of reads per second: whole app on two servers 116,407; services without a gateway 93,126; services behind a gateway 38,145; whole app on one server 47,681.</title><defs><marker id="e-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#666666"/></marker><marker id="s-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#666666"/></marker><marker id="e-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#257de0"/></marker><marker id="s-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#257de0"/></marker><marker id="e-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#f47230"/></marker><marker id="s-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9,5 L0,9.2 Z" fill="#f47230"/></marker></defs><rect width="640" height="292" fill="#ffffff"/><text x="16" y="30" font-size="18" fill="#191919" text-anchor="start" font-weight="600">Reads per second on the same hardware</text>
+<text x="16" y="52" font-size="14" fill="#666666" text-anchor="start" font-weight="400">Two small app servers with one core each, except the last bar.</text>
+<text x="16" y="82" font-size="14" fill="#191919" text-anchor="start" font-weight="400">The whole app on both servers</text>
+<path d="M16,90 h516.0 q4,0 4,4 v8 q0,4 -4,4 h-516.0 Z" fill="#257de0"/>
+<text x="544.0" y="103" font-size="14" fill="#191919" text-anchor="start" font-weight="600">116,407</text>
+<text x="16" y="130" font-size="14" fill="#191919" text-anchor="start" font-weight="400">Split into services, no gateway</text>
+<path d="M16,138 h412.0 q4,0 4,4 v8 q0,4 -4,4 h-412.0 Z" fill="#b9b9b9"/>
+<text x="440.0" y="151" font-size="14" fill="#191919" text-anchor="start" font-weight="600">93,126</text>
+<text x="16" y="178" font-size="14" fill="#191919" text-anchor="start" font-weight="400">Split into services, behind a gateway</text>
+<path d="M16,186 h166.4 q4,0 4,4 v8 q0,4 -4,4 h-166.4 Z" fill="#b9b9b9"/>
+<text x="194.4" y="199" font-size="14" fill="#191919" text-anchor="start" font-weight="600">38,145</text>
+<text x="16" y="226" font-size="14" fill="#191919" text-anchor="start" font-weight="400">For comparison: the whole app on one server</text>
+<path d="M16,234 h209.0 q4,0 4,4 v8 q0,4 -4,4 h-209.0 Z" fill="#b9b9b9"/>
+<text x="237.0" y="247" font-size="14" fill="#191919" text-anchor="start" font-weight="600">47,681</text>
+<text x="16" y="280" font-size="13" fill="#666666" text-anchor="start" font-weight="400">One server: best of four runs; the other three held 38,145.</text>
+</svg>
