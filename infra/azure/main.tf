@@ -48,6 +48,10 @@ resource "azurerm_virtual_network_peering" "region" {
   resource_group_name       = azurerm_resource_group.rg.name
   virtual_network_name      = azurerm_virtual_network.net[each.value.from].name
   remote_virtual_network_id = azurerm_virtual_network.net[each.value.to].id
+
+  # Adding a subnet or its security group puts the network back into "updating", and Azure
+  # refuses to peer a network in that state.
+  depends_on = [azurerm_subnet_network_security_group_association.main]
 }
 
 # Azure's default rules already allow all traffic inside the virtual network and from
