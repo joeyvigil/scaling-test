@@ -48,6 +48,10 @@ STATS_INTERVAL=${STATS_INTERVAL:-5}
 for bin in oha jq curl python3; do command -v "$bin" >/dev/null || { echo "missing $bin" >&2; exit 1; }; done
 curl -sf "$TARGET/health" >/dev/null || { echo "$TARGET/health is not answering" >&2; exit 1; }
 
+# Each connection is an open file; the usual soft limit of 1024 is too low for CONNECTIONS
+# in the thousands.
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+
 OUT="results/$(date +%Y%m%d-%H%M%S)-$LABEL-$SCENARIO"
 mkdir -p "$OUT"
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%T)" "$*"; }

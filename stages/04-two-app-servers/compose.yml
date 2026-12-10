@@ -1,0 +1,45 @@
+# Stage 4: two app servers with one database, each with its own read cache. For checking
+# behaviour locally (seeding, overselling, stale caches); there is no load balancer here, so
+# reach app-1 on port 18081 and app-2 on 18082. Speed is only meaningful on the cloud VMs.
+#   docker compose up --build -d
+name: scaling-04
+
+services:
+  app-1: &app
+    build: ../../app
+    image: scaling-catalog
+    cpuset: "0,1"
+    mem_limit: 1g
+    ports: ["127.0.0.1:${APP_PORT:-18081}:8080"]
+    environment:
+      DATABASE_URL: postgres://app:app@postgres:5432/catalog
+      POOL_SIZE: "64"
+      ORDER_BATCH: "${ORDER_BATCH:-1}"  # 0 = stage 0 behaviour, for A/B runs
+      BATCH_MAX: "${BATCH_MAX:-512}"
+      BATCH_WORKERS: "${BATCH_WORKERS:-1}"
+      DIAG: "${DIAG:-0}"
+      READ_CACHE: "${READ_CACHE:-1}"  # 0 = stage 1 behaviour, for A/B runs
+      CACHE_SIZE: "${CACHE_SIZE:-100000}"
+      CACHE_TTL_MS: "${CACHE_TTL_MS:-10000}"
+      SEED_ROWS: "${SEED_ROWS:-1000000}"
+    depends_on: [postgres]
+
+  app-2:
+    <<: *app
+    ports: ["127.0.0.1:${APP2_PORT:-18082}:8080"]
+
+  postgres:
+    image: postgres:19
+    cpuset: "2"
+    mem_limit: 1g
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: catalog
+    # Default durability (fsync on): writes really hit the disk, as in production.
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=200",
+              "-c", "min_wal_size=2GB", "-c", "max_wal_size=4GB"]  # see deploy.sh
+    volumes: [pg-data:/var/lib/postgresql]
+
+volumes:
+  pg-data:

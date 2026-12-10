@@ -2,9 +2,21 @@ locals {
   # Flatten { app = { count = 2 } } into app-1, app-2, ...
   instances = merge([
     for role, v in var.vms : {
-      for i in range(v.count) : "${role}-${i + 1}" => { role = role, size = v.size }
+      for i in range(v.count) : "${role}-${i + 1}" => {
+        role     = role
+        size     = v.size
+        location = coalesce(v.location, var.location)
+      }
     }
   ]...)
+
+  # Region => number, used for its address range (10.<number>.0.0/16). The main region is 0.
+  regions = concat([var.location], sort(setsubtract([for v in local.instances : v.location], [var.location])))
+  region  = { for i, r in local.regions : r => i }
+  # Every ordered pair of regions: peering has to be declared from both sides.
+  peerings = merge([for a in local.regions : { for b in local.regions : "${a}-${b}" => { from = a, to = b } if a != b }]...)
+
+  apps = { for k, v in local.instances : k => v if v.role == "app" }
 }
 
 resource "azurerm_resource_group" "rg" {
@@ -13,26 +25,39 @@ resource "azurerm_resource_group" "rg" {
 }
 
 resource "azurerm_virtual_network" "net" {
-  name                = "${var.prefix}-net"
+  for_each            = local.region
+  name                = "${var.prefix}-net-${each.key}"
   resource_group_name = azurerm_resource_group.rg.name
-  location            = azurerm_resource_group.rg.location
-  address_space       = ["10.0.0.0/16"]
+  location            = each.key
+  address_space       = ["10.${each.value}.0.0/16"]
 }
 
 resource "azurerm_subnet" "main" {
+  for_each             = local.region
   name                 = "main"
   resource_group_name  = azurerm_resource_group.rg.name
-  virtual_network_name = azurerm_virtual_network.net.name
-  address_prefixes     = ["10.0.1.0/24"]
+  virtual_network_name = azurerm_virtual_network.net[each.key].name
+  address_prefixes     = ["10.${each.value}.1.0/24"]
 }
 
-# Azure's default rules already allow all traffic inside the virtual network, so the
-# VMs reach each other on any port. From the internet, only SSH (ports 22 and 443) from
-# your IP.
+# Private connection between regions, over Azure's backbone. Billed per GB in each
+# direction, unlike traffic within a region.
+resource "azurerm_virtual_network_peering" "region" {
+  for_each                  = local.peerings
+  name                      = "to-${each.value.to}"
+  resource_group_name       = azurerm_resource_group.rg.name
+  virtual_network_name      = azurerm_virtual_network.net[each.value.from].name
+  remote_virtual_network_id = azurerm_virtual_network.net[each.value.to].id
+}
+
+# Azure's default rules already allow all traffic inside the virtual network and from
+# peered ones, so the VMs reach each other on any port. From the internet, only SSH (ports
+# 22 and 443) from your IP.
 resource "azurerm_network_security_group" "nsg" {
-  name                = "${var.prefix}-nsg"
+  for_each            = local.region
+  name                = "${var.prefix}-nsg-${each.key}"
   resource_group_name = azurerm_resource_group.rg.name
-  location            = azurerm_resource_group.rg.location
+  location            = each.key
 
   security_rule {
     name                       = "ssh-admin"
@@ -48,15 +73,16 @@ resource "azurerm_network_security_group" "nsg" {
 }
 
 resource "azurerm_subnet_network_security_group_association" "main" {
-  subnet_id                 = azurerm_subnet.main.id
-  network_security_group_id = azurerm_network_security_group.nsg.id
+  for_each                  = local.region
+  subnet_id                 = azurerm_subnet.main[each.key].id
+  network_security_group_id = azurerm_network_security_group.nsg[each.key].id
 }
 
 resource "azurerm_public_ip" "vm" {
   for_each            = local.instances
   name                = "${var.prefix}-${each.key}-ip"
   resource_group_name = azurerm_resource_group.rg.name
-  location            = azurerm_resource_group.rg.location
+  location            = each.value.location
   allocation_method   = "Static"
   sku                 = "Standard"
 }
@@ -65,13 +91,13 @@ resource "azurerm_network_interface" "vm" {
   for_each            = local.instances
   name                = "${var.prefix}-${each.key}-nic"
   resource_group_name = azurerm_resource_group.rg.name
-  location            = azurerm_resource_group.rg.location
+  location            = each.value.location
   # Bypasses the host's virtual switch for lower, steadier latency between VMs.
   accelerated_networking_enabled = true
 
   ip_configuration {
     name                          = "main"
-    subnet_id                     = azurerm_subnet.main.id
+    subnet_id                     = azurerm_subnet.main[each.value.location].id
     private_ip_address_allocation = "Dynamic"
     public_ip_address_id          = azurerm_public_ip.vm[each.key].id
   }
@@ -82,7 +108,7 @@ resource "azurerm_linux_virtual_machine" "vm" {
   name                  = "${var.prefix}-${each.key}"
   computer_name         = each.key
   resource_group_name   = azurerm_resource_group.rg.name
-  location              = azurerm_resource_group.rg.location
+  location              = each.value.location
   size                  = each.value.size
   admin_username        = "bench"
   network_interface_ids = [azurerm_network_interface.vm[each.key].id]
@@ -116,7 +142,7 @@ resource "azurerm_managed_disk" "data" {
   for_each             = { for k, v in local.instances : k => v if v.role == "db" }
   name                 = "${var.prefix}-${each.key}-data"
   resource_group_name  = azurerm_resource_group.rg.name
-  location             = azurerm_resource_group.rg.location
+  location             = each.value.location
   storage_account_type = "Premium_LRS"
   create_option        = "Empty"
   disk_size_gb         = var.db_data_disk_gb
@@ -128,4 +154,56 @@ resource "azurerm_virtual_machine_data_disk_attachment" "data" {
   virtual_machine_id = azurerm_linux_virtual_machine.vm[each.key].id
   lun                = 0
   caching            = "None"
+}
+
+# With more than one app VM, a private load balancer spreads connections over the apps that
+# answer /health. It works per connection, not per request, and runs in Azure's network
+# rather than on a VM, so it takes none of the vCPU quota.
+resource "azurerm_lb" "app" {
+  count               = length(local.apps) > 1 ? 1 : 0
+  name                = "${var.prefix}-lb"
+  resource_group_name = azurerm_resource_group.rg.name
+  location            = var.location
+  sku                 = "Standard"
+
+  frontend_ip_configuration {
+    name                          = "app"
+    subnet_id                     = azurerm_subnet.main[var.location].id
+    private_ip_address_allocation = "Dynamic"
+  }
+}
+
+resource "azurerm_lb_backend_address_pool" "app" {
+  count           = length(azurerm_lb.app)
+  name            = "app"
+  loadbalancer_id = azurerm_lb.app[0].id
+}
+
+resource "azurerm_network_interface_backend_address_pool_association" "app" {
+  for_each                = length(local.apps) > 1 ? local.apps : {}
+  network_interface_id    = azurerm_network_interface.vm[each.key].id
+  ip_configuration_name   = "main"
+  backend_address_pool_id = azurerm_lb_backend_address_pool.app[0].id
+}
+
+resource "azurerm_lb_probe" "app" {
+  count               = length(azurerm_lb.app)
+  name                = "health"
+  loadbalancer_id     = azurerm_lb.app[0].id
+  protocol            = "Http"
+  port                = 8080
+  request_path        = "/health"
+  interval_in_seconds = 5
+}
+
+resource "azurerm_lb_rule" "app" {
+  count                          = length(azurerm_lb.app)
+  name                           = "http"
+  loadbalancer_id                = azurerm_lb.app[0].id
+  protocol                       = "Tcp"
+  frontend_port                  = 8080
+  backend_port                   = 8080
+  frontend_ip_configuration_name = "app"
+  backend_address_pool_ids       = [azurerm_lb_backend_address_pool.app[0].id]
+  probe_id                       = azurerm_lb_probe.app[0].id
 }

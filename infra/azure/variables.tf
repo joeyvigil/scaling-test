@@ -4,7 +4,7 @@ variable "subscription_id" {
 }
 
 variable "location" {
-  description = "Azure region. All VMs share it so traffic stays on one regional network."
+  description = "Main Azure region: the app and database VMs, so their traffic stays on one regional network."
   type        = string
   default     = "eastus"
 }
@@ -29,16 +29,18 @@ variable "ssh_public_key_path" {
 # stage adds capacity. Sizes are non-burstable on purpose: burstable (B-series) VMs
 # throttle under sustained load and would make the numbers meaningless.
 #
-# The default fits a Free Trial subscription, which allows 4 vCPUs per region and cannot
-# raise that quota: no dedicated load generator, so bench/cloud.sh runs it on app-1,
-# pinned to CPU 1 with the app on CPU 0. With more quota, add
-#   loadgen = { count = 1, size = "Standard_D2als_v7" }
-# and the load generator moves to its own VM, with the app getting both CPUs.
+# The default has no dedicated load generator: bench/cloud.sh runs it on app-1, pinned to
+# CPU 1 with the app on CPU 0. Those are two hyperthreads of one physical core.
+#
+# A Free Trial allows 4 vCPUs *per region* and cannot raise that, so a role can set its own
+# `location`: each region gets its own network, peered with the others. See
+# layouts/two-apps.tfvars (LAYOUT=two-apps bench/cloud.sh up).
 variable "vms" {
-  description = "VM role => { count, size }."
+  description = "VM role => { count, size, location (default: var.location) }."
   type = map(object({
-    count = number
-    size  = string
+    count    = number
+    size     = string
+    location = optional(string)
   }))
   default = {
     app = { count = 1, size = "Standard_D2als_v7" }

@@ -10,7 +10,9 @@ between app and database, and the database password is a hardcoded test value.
 ## Results at a glance
 
 Two 2-vCPU Azure VMs (`Standard_D2als_v7`): one runs the app (on 1 vCPU) next to the load
-generator, the other runs Postgres. Capacity is the highest request rate held with p99 at
+generator, the other runs Postgres. Those two vCPUs are hyperthreads of one physical core,
+so in stages 0–3 the app and the load generator competed for the same core, and the read
+figures probably understate the app. Capacity is the highest request rate held with p99 at
 or under 50 ms and under 1% errors. Every order is durable (on disk) before the app
 confirms it.
 
@@ -72,17 +74,19 @@ one app server and one database means one failure stops everything.
 
 ## Going further
 
-The Azure Free Trial caps a region at 4 vCPUs and refuses increases, so the classic
-scale-out stages couldn't be measured here:
+The Azure Free Trial caps vCPUs at 4 and refuses increases, but that cap is *per region*,
+and 1-vCPU non-burstable sizes exist (an earlier version of this README wrongly said
+scale-out didn't fit). Moving the load generator to a second region makes room:
 
-- **more app servers behind a load balancer**, for reads and availability (the app is
-  CPU-bound on reads; a separate load-generator VM would also show the cache's real limit);
+- **more app servers behind a load balancer**, for reads and availability: built as stage 4
+  (`stages/04-two-app-servers`, `LAYOUT=two-apps`), not measured yet;
 - **read replicas**, for database reads and failover;
 - **sharding**, once one database can't take the writes;
 - **a separate queue (e.g. Kafka) or slow downstream work**, the conditions under which
   stage 3's asynchronous orders would pay off.
 
-With more quota, `infra/azure` scales by raising a VM count (see "Where it runs").
+`infra/azure` scales by raising a VM count or placing a role in another region (see "Where
+it runs").
 
 ## The app
 
@@ -128,15 +132,21 @@ and re-applying. Database VMs also get a Premium SSD data disk without host cach
 Postgres (mounted at `/data`) and write dirty file data after 5 s instead of 30 s; both came
 out of the stage 1–2 findings.
 
-The default fits an Azure Free Trial, which caps a region at 4 vCPUs and can't raise it.
-With no `loadgen` VM, the load generator runs on `app-1`, pinned to CPU 1 while the app is
+An Azure Free Trial allows 4 vCPUs and 3 public IPs per region and can't raise that. The
+default layout uses one region. With no `loadgen` VM, the load generator runs on `app-1`, pinned to CPU 1 while the app is
 pinned to CPU 0. App-to-database traffic still crosses the real network and the database
-has its VM to itself, but **app capacity is measured on 1 vCPU**. With more quota, add
-`loadgen = { count = 1, size = "Standard_D2als_v7" }` to `vms`; the scripts then use it
-and give the app both CPUs.
+has its VM to itself, but **app capacity is measured on 1 vCPU**, a hyperthread of the core
+the load generator is also using.
+
+`LAYOUT=two-apps bench/cloud.sh up` (`infra/azure/layouts/two-apps.tfvars`) creates two
+1-vCPU app servers (`Standard_F1als_v7`, a whole core each) and the database in the main
+region, behind a private Azure load balancer, and a 4-vCPU load generator in `eastus2`. The
+two regions' networks are peered. Two things to know when comparing numbers: requests cross
+regions, which adds latency, and that traffic is billed per GB.
 
 ```bash
 az login                                        # once per machine
+bench/cloud.sh plan                             # preview without creating anything
 bench/cloud.sh up                               # create VMs (shows the plan, asks first)
 bench/cloud.sh deploy 02-read-cache postgres    # ship the image, start a stage
 bench/cloud.sh bench s02 read                   # stepped load from the load generator
@@ -415,7 +425,7 @@ the sibling hyperthread, so not comparable with cloud numbers):
 ## Running locally
 
 Every stage has a compose file with the same CPU pinning (app on CPUs 0–1, Postgres on 2,
-CPU 3 left for the load generator):
+CPU 3 left for the load generator; stage 4 runs two app servers, on ports 18081 and 18082):
 
 ```bash
 cd stages/02-read-cache && docker compose up --build -d && cd -   # or 00-single-node (--profile postgres|sqlite), 01-batched-writes, 03-async-orders

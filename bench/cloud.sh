@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Drive a stage on Azure VMs created by infra/azure.
 #
+#   bench/cloud.sh plan                     show what `up` would create, without creating it
 #   bench/cloud.sh up                       create the VMs (terraform apply) and wait for boot
 #   bench/cloud.sh deploy STAGE PROFILE     ship the app image, run stages/STAGE/deploy.sh PROFILE
 #   bench/cloud.sh bench LABEL read|write   run bench/step.sh on the load generator, fetch results
@@ -8,13 +9,14 @@
 #   bench/cloud.sh ssh NAME [CMD...]        shell (or command) on a VM, e.g. app-1
 #   bench/cloud.sh down                     destroy everything (terraform destroy)
 #
-# Env: SSH_PORT=22. VMs also accept SSH on 443, for networks where you are allowed to
+# Env: LAYOUT=two-apps makes plan/up use infra/azure/layouts/two-apps.tfvars instead of the
+# default VMs. SSH_PORT=22. VMs also accept SSH on 443, for networks where you are allowed to
 # use it but port 22 is blocked.
 # YES=1 skips Terraform's confirmation prompt. PGWAITS=1 makes `bench` also record
 # Postgres wait events and disk stats on db-1 (bench/pg_waits.sh) into the results. Extra env for `bench` (START, STEP,
 # FACTOR, SLO_MS, CONNECTIONS, ...) is passed through to step.sh.
 #
-# Without a loadgen VM (the Free Trial default), the load generator runs on app-1:
+# Without a loadgen VM (the default layout), the load generator runs on app-1:
 # oha is pinned to CPU 1 and deploy.sh pins the app to CPU 0 ($APP_CPUSET).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,12 +25,18 @@ TF_DIR=infra/azure
 KNOWN_HOSTS=$TF_DIR/.known_hosts
 SSH_OPTS=(-p "${SSH_PORT:-22}" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$ROOT/$KNOWN_HOSTS" -o ConnectTimeout=10 -o ServerAliveInterval=30)
 
+if [[ -n ${LAYOUT:-} && ! -f $TF_DIR/layouts/$LAYOUT.tfvars ]]; then
+  echo "no such layout: $TF_DIR/layouts/$LAYOUT.tfvars" >&2; exit 1
+fi
+
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%T)" "$*"; }
 tf() { mise exec -- terraform -chdir="$TF_DIR" "$@"; }
 
 hosts_json() { tf output -json hosts; }
 # Names of VMs with a role, e.g. `names app` → app-1 app-2
 names() { hosts_json | jq -r --arg r "$1" 'to_entries[] | select(.value.role == $r) | .key' | sort -V; }
+# The load balancer's address, or nothing with a single app VM.
+lb_ip() { tf output -raw lb_ip; }
 pub()  { hosts_json | jq -r --arg n "$1" '.[$n].public_ip'; }
 priv() { hosts_json | jq -r --arg n "$1" '.[$n].private_ip'; }
 # The VM that generates load: a loadgen VM if there is one, otherwise app-1 (co-located).
@@ -42,6 +50,13 @@ tf_vars() {
   sub=$(az account show --query id -o tsv) || { echo "run: az login" >&2; exit 1; }
   ip=$(curl -fsS https://api.ipify.org) || { echo "could not determine your public IP" >&2; exit 1; }
   echo "-var=subscription_id=$sub" "-var=admin_ssh_cidr=$ip/32"
+  if [[ -n ${LAYOUT:-} ]]; then echo "-var-file=layouts/$LAYOUT.tfvars"; fi
+}
+
+cmd_plan() {
+  tf init -input=false >/dev/null
+  # shellcheck disable=SC2046
+  tf plan -input=false $(tf_vars)
 }
 
 cmd_up() {
@@ -136,6 +151,6 @@ cmd_bench() {
 cmd_ssh() { local n=${1:?name}; shift; ssh -A "${SSH_OPTS[@]}" "bench@$(pub "$n")" "$@"; }
 
 case ${1:-} in
-  up|down|hosts|deploy|bench|ssh) c=$1; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  plan|up|down|hosts|deploy|bench|ssh) c=$1; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

@@ -8,3 +8,8 @@ output "hosts" {
     }
   }
 }
+
+# Private address of the load balancer, or "" with a single app VM.
+output "lb_ip" {
+  value = try(azurerm_lb.app[0].private_ip_address, "")
+}
