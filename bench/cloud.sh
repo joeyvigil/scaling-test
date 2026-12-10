@@ -5,6 +5,7 @@
 #   bench/cloud.sh up                       create the VMs (terraform apply) and wait for boot
 #   bench/cloud.sh deploy STAGE PROFILE     ship the app image, run stages/STAGE/deploy.sh PROFILE
 #   bench/cloud.sh bench LABEL read|write   run bench/step.sh on the load generator, fetch results
+#   bench/cloud.sh chat LABEL [ARGS...]     run chat-load on the load generator (stage 6)
 #   bench/cloud.sh hosts                    list VMs and their IPs
 #   bench/cloud.sh ssh NAME [CMD...]        shell (or command) on a VM, e.g. app-1
 #   bench/cloud.sh down                     destroy everything (terraform destroy)
@@ -87,11 +88,18 @@ cmd_deploy() {
   local stage=${1:?stage, e.g. 00-single-node} profile=${2:?profile, e.g. postgres}
   local dir="stages/$stage"
   [[ -f $dir/deploy.sh ]] || { echo "$dir/deploy.sh not found" >&2; exit 1; }
-  log "building app image locally"
-  docker build -q -t scaling-catalog app >/dev/null
-  for n in $(names app); do
+  # A stage runs app/ unless its app-dir file names another directory, whose image then also
+  # goes to the load generator (it contains the matching load tool).
+  local app_dir=app image=scaling-catalog to; to=$(names app)
+  if [[ -f $dir/app-dir ]]; then
+    app_dir=$(<"$dir/app-dir") image=scaling-$(<"$dir/app-dir")
+    to+=" $(loadgen)"
+  fi
+  log "building $app_dir image locally"
+  docker build -q -t "$image" "$app_dir" >/dev/null
+  for n in $to; do
     log "shipping image to $n"
-    docker save scaling-catalog | gzip -1 | on "$n" 'gunzip | docker load -q' >/dev/null
+    docker save "$image" | gzip -1 | on "$n" 'gunzip | docker load -q' >/dev/null
   done
   # deploy.sh is sourced so it can use on/priv/names. It should leave the target URL in TARGET.
   # APP_CPUSET keeps the app off the load generator's CPU when they share app-1.
@@ -102,9 +110,51 @@ cmd_deploy() {
   [[ -n $TARGET ]] || { echo "$dir/deploy.sh did not set TARGET" >&2; exit 1; }
   log "waiting for $TARGET/health (as seen from the load generator)"
   local lg; lg=$(loadgen)
-  on "$lg" "for i in \$(seq 600); do curl -sf $TARGET/health >/dev/null && exit 0; sleep 1; done; exit 1"
+  on "$lg" "for i in \$(seq 600); do curl -sf ${TARGET%%,*}/health >/dev/null && exit 0; sleep 1; done; exit 1"
   echo "$TARGET" > "$TF_DIR/.target"
   log "deployed $stage/$profile → $TARGET"
+}
+
+# Run a command in ~/scaling on a VM and print its output, returning its exit code. It is
+# detached on the VM and followed from here, so losing the SSH connection doesn't end it:
+# reconnect and carry on.
+run_detached() {
+  local vm=$1 cmd=$2
+  on "$vm" 'mkdir -p ~/scaling && cd ~/scaling && rm -f run.exit run.log && cat > run.sh' <<RUN
+$cmd
+echo \$? > run.exit
+RUN
+  on "$vm" 'cd ~/scaling && setsid nohup bash run.sh > run.log 2>&1 < /dev/null &'
+  local rc="" out new seen=0 fails=0
+  while [[ -z $rc ]]; do
+    sleep 5
+    # First line: exit code, if finished (read before the log, so the log is complete).
+    if out=$(on "$vm" "cd ~/scaling && echo \"rc=\$(cat run.exit 2>/dev/null)\" && tail -n +$((seen + 1)) run.log"); then
+      fails=0 rc=${out%%$'\n'*} rc=${rc#rc=}
+      if [[ $out == *$'\n'* ]]; then
+        new=${out#*$'\n'}
+        printf '%s\n' "$new"
+        seen=$((seen + $(wc -l <<<"$new")))
+      fi
+    else
+      fails=$((fails + 1))
+      log "lost contact with $vm, retrying ($fails)"
+      (( fails < 30 )) || { echo "gave up on $vm; the run may still be going there" >&2; return 1; }
+    fi
+  done
+  return "$rc"
+}
+
+cmd_chat() {
+  local label=${1:?label}; shift
+  local lg out rc=0; lg=$(loadgen)
+  out=results/$(date -u +%Y%m%d-%H%M%S)-$label-chat
+  mkdir -p "$out"
+  echo "chat-load $*" > "$out/log.txt"
+  run_detached "$lg" "docker run --rm --network host --ulimit nofile=1000000:1000000 scaling-chat chat-load --urls $(cat "$TF_DIR/.target") $*" | tee -a "$out/log.txt" || rc=$?
+  for n in $(names app); do on "$n" 'docker logs chat 2>&1; docker inspect chat --format "state: {{.State.Status}} oom-killed: {{.State.OOMKilled}} exit: {{.State.ExitCode}}"' > "$out/chat-$n.log" || true; done
+  log "done → $out"
+  return "$rc"
 }
 
 cmd_bench() {
@@ -135,31 +185,8 @@ cmd_bench() {
   fi
   log "syncing bench/ to $lg"
   tar -cz bench | on "$lg" 'rm -rf ~/scaling && mkdir -p ~/scaling/results && tar -xz -C ~/scaling'
-  # The run is detached on the VM and followed from here, so losing this SSH connection
-  # doesn't end it: reconnect and carry on.
-  on "$lg" 'cat > ~/scaling/run.sh' <<RUN
-cd ~/scaling
-env TARGET=$target STATS=${STATS:-ssh} STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'
-echo \$? > run.exit
-RUN
-  on "$lg" 'cd ~/scaling && setsid nohup bash run.sh > run.log 2>&1 < /dev/null &'
-  local rc="" out new seen=0 fails=0
-  while [[ -z $rc ]]; do
-    sleep 5
-    # First line: exit code, if finished (read before the log, so the log is complete).
-    if out=$(on "$lg" "cd ~/scaling && echo \"rc=\$(cat run.exit 2>/dev/null)\" && tail -n +$((seen + 1)) run.log"); then
-      fails=0 rc=${out%%$'\n'*} rc=${rc#rc=}
-      if [[ $out == *$'\n'* ]]; then
-        new=${out#*$'\n'}
-        printf '%s\n' "$new"
-        seen=$((seen + $(wc -l <<<"$new")))
-      fi
-    else
-      fails=$((fails + 1))
-      log "lost contact with $lg, retrying ($fails)"
-      (( fails < 30 )) || { echo "gave up on $lg; the run may still be going there" >&2; return 1; }
-    fi
-  done
+  local rc=0
+  run_detached "$lg" "env TARGET=$target STATS=${STATS:-ssh} STATS_HOSTS='${stats_hosts% }' ${passthru[*]} bench/step.sh '$label' '$scenario'" || rc=$?
   log "fetching results"
   on "$lg" 'cd ~/scaling/results && tar -cz .' | tar -xz -C results
   local dir; dir=$(ls -d results/*-"$label-$scenario" | tail -1)
@@ -180,6 +207,6 @@ RUN
 cmd_ssh() { local n=${1:?name}; shift; ssh -A "${SSH_OPTS[@]}" "bench@$(pub "$n")" "$@"; }
 
 case ${1:-} in
-  plan|up|down|hosts|deploy|bench|ssh) c=$1; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  plan|up|down|hosts|deploy|bench|chat|ssh) c=$1; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

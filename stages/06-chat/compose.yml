@@ -1,0 +1,28 @@
+# Stage 6: the chat server with Postgres, for checking behaviour locally.
+#   docker compose up --build -d
+#   cd ../../chat && cargo run --release --bin chat-load -- --urls http://127.0.0.1:18081 --conns 3000
+name: scaling-06
+
+services:
+  chat:
+    build: ../../chat
+    image: scaling-chat
+    cpuset: "0,1"
+    ulimits: { nofile: 100000 }
+    ports: ["127.0.0.1:${APP_PORT:-18081}:8080"]
+    environment:
+      DATABASE_URL: postgres://app:app@postgres:5432/chat
+      WS_BUFFER: "${WS_BUFFER:-4096}"
+    depends_on: [postgres]
+
+  postgres:
+    image: postgres:19
+    cpuset: "2"
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: chat
+    volumes: [pg-data:/var/lib/postgresql]
+
+volumes:
+  pg-data:
