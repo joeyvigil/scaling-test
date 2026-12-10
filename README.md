@@ -38,6 +38,10 @@ same database. Splitting the app into microservices on the same hardware cut rea
 third, almost all of it the gateway's extra hop, and made stock and orders drift apart when
 a service crashed.
 
+Stage 6 is a different app, a chat server (`chat/`), on one of those small app servers (1
+core, 2 GB): **100,000 open connections**, or with 50,000 open, **6,000 messages/s**
+delivered 36,000 times a second, each saved to disk first.
+
 **On one app server, stage 2 is the recommended configuration** (`bench/cloud.sh deploy 02-read-cache
 postgres`). Stage 3 replies about twice as fast but carries ~40% less write load, because
 its queue lives on the same database and disk it was meant to protect; it stays as a
@@ -69,6 +73,9 @@ generator's core was 85–88% busy.
 - **At the top, serving small reads is mostly network work.** With a core full, about 70%
   of it was the kernel moving packets. That's why an extra hop (a gateway, a service call)
   costs far more than the few lines of code it runs.
+- **Library defaults are sized for someone else.** The WebSocket library's 128 KB read buffer
+  per connection capped the chat server below 10,000 connections; 4 KB gave 100,000. The
+  web server's default connection queue and the first pool size were the same story.
 - **Find the cause before fixing.** The "~200 ms stall" was blamed in turn on the
   sampler, the load generator, step starts and the app; per-phase timing in the app
   (`DIAG=1`), Postgres wait events (`PGWAITS=1`) and per-second disk stats eventually
@@ -79,10 +86,11 @@ generator's core was 85–88% busy.
 Rough estimates, assuming the endpoints stay this simple and peaks are run at about half
 of measured capacity (~35,000 reads/s, ~6,000 writes/s):
 
-- **Chat app, 1 million users** (25% active daily, 50 messages each): ~700 message
-  writes/s at peak, about 6% of write capacity, and 25–50k open connections. Speed would
-  carry roughly 10 million users. The first real limit is storage: ~5 GB of messages a
-  day fills the 64 GB data disk in about two weeks.
+- **Chat app, 1 million users** (25% active daily, 50 messages each): ~700 messages/s at
+  peak and 25–50k open connections. Stage 6 measured this on one 1-core, 2 GB server: it
+  carried that load at 10% CPU. Open connections, limited by memory, run out first, at
+  roughly 2–4 million users; messages at about 8 million. Storage is 214 bytes a message, so
+  ~2.7 GB a day: the 64 GB data disk fills in about three weeks.
 - **Store, 10 million users** (5% active daily, ~60 product lookups each, 2–3% buy):
   ~3,500 reads/s at a 10× sale peak and tens of orders per second, a few percent of
   capacity.
@@ -100,6 +108,8 @@ scale-out didn't fit). Moving the load generator to a second region makes room:
 - **more app servers behind a load balancer**, for reads and availability: done, stage 4
   (`stages/04-two-app-servers`, `LAYOUT=two-apps`);
 - **microservices**: done, stage 5 (`stages/05-microservices`);
+- **a second chat server**, which needs a way to pass messages between servers (such as
+  Redis or Postgres notifications), since each only knows its own connections;
 - **read replicas**, for database reads and failover;
 - **sharding**, once one database can't take the writes;
 - **a separate queue (e.g. Kafka) or slow downstream work**, the conditions under which
@@ -190,6 +200,7 @@ hour while they exist.
 | 3 | stage 2 + asynchronous orders (`ASYNC_ORDERS=1`): 202 once the request is durably queued in Postgres, placed by a background processor | writes: accepting is the limit, because every order is now written twice (queue insert, then processing and a queue-row update) on the same database and disk; Postgres does ~2× the work per order | (unchanged) / 6,612 accepted (sync on the same VMs: 11,562) |
 | 4 | stage 2's app on two 1-vCPU servers behind an Azure load balancer (other VMs, load from another region) | reads: app server CPU, ~70% of it kernel networking; writes: WAL-segment stalls, which also block the other server through row locks | **116,407** / 11,942 (one server: 38,145–47,681 / –) |
 | 5 | stage 4's hardware with the app split into gateway, catalog and orders services, two databases | reads: app server CPU, spent three times over on network hops; writes: the same WAL stalls, reached one step earlier | 38,145 / 9,952 (no gateway: 93,126 / 9,952) |
+| 6 | a chat server (`chat/`) on one 1-core, 2 GB VM, with stage 1's batching and Postgres setup | connections: memory, ~11 KB each; large rooms: CPU, all of it delivering; small rooms: p99 at 74% CPU, cause not found | 100,000 connections; 6,000 messages/s |
 
 Stage 0 cloud runs, 2026-12-08: 2 × `Standard_D2als_v7` in eastus, app on 1 vCPU next to the
 load generator (see "Where it runs"). Capacity is req/s with p99 ≤ 50 ms. The CPU figures are
@@ -504,6 +515,47 @@ reserves stock for a whole batch in one call.
   scaling or isolating parts separately. Here both services were scaled together, and the
   services are small; with heavier work per request the hop would matter less.
 
+**Stage 6, chat** (cloud, 2026-12-10; `results/*-s06-*`). `LAYOUT=one-app`: the chat server on
+a `Standard_F1als_v7` (1 core, 2 GB), Postgres on the same size as before, and the load
+generator in eastus2, ~5 ms away. A message is committed before anyone receives it; its
+delivery time runs from the moment it was due to be sent until each member of the room has
+it. Same 50 ms p99 limit, and a step also fails if any delivery is missing.
+
+Connections, with 700 messages/s in rooms of 6 going on throughout:
+
+| Open connections | 9,996 | 24,996 | 49,998 | 75,000 | 99,996 | 125,000 |
+|---|---|---|---|---|---|---|
+| p99 | 13.6 ms | 13.7 ms | 13.7 ms | 13.7 ms | 13.7 ms | out of memory |
+| server CPU | 7% | 8% | 10% | 11% | 12% | – |
+| memory used (of 1,893 MB) | 638 MB | 839 MB | 1,136 MB | 1,405 MB | 1,683 MB | – |
+
+Messages, with 50,000 connections open:
+
+| | Rooms of 6 (2 runs) | Rooms of 100 (1 run) |
+|---|---|---|
+| capacity | **6,000 messages/s**, both runs | 600 messages/s |
+| deliveries at capacity | 36,000/s | **60,000/s** |
+| p50 / p99 at capacity | 12.8 / 25 ms | 15.2 / 19.8 ms |
+| server CPU at capacity | 57% | 84% |
+| next step | 8,000: p99 52 and 56 ms at 74% CPU | 800: CPU full, 78,584/s delivered |
+
+- **Nothing was lost** in any step, including the failing ones.
+- **A connection costs ~11 KB**, kernel included. With the WebSocket library's default read
+  buffer (128 KB) the same server ran out of memory between 5,000 and 10,000 connections.
+- **Deliveries are the work, not messages.** One message to a room of 100 costs the server
+  about as much as 17 to rooms of 6.
+- **Why rooms of 6 fail at 8,000 messages/s isn't known**: the CPU had room. It misses the
+  limit narrowly, and the occasional 80–190 ms delays look like earlier stages' commit
+  stalls, which weren't recorded here.
+- Checked locally: outsiders can't post to a room, a reader that stops reading is closed,
+  and after a `kill -9` under load every delivered message was in the database.
+- **Not covered:** encryption (TLS adds memory and CPU per connection), logins, loading
+  history under load, typing and presence signals, phones that come and go, and a second
+  server. One process means a restart disconnects everyone.
+- The load tool started each message's clock one message gap too early, so the delivery
+  times above are up to 1 / rate too high: 1.4 ms at 700 messages/s, 0.2 ms at 6,000, 1.7
+  ms at 600. Fixed since; it doesn't change any pass or fail.
+
 **SQLite at equal durability** (`SQLITE_SYNC=FULL`, cloud, 2026-12-09): it failed its first
 step. At 200 req/s offered it achieved 85 req/s with p99 21.7 s, against 1,917 req/s with the
 default `NORMAL`. Each commit waits for the disk, and with 8 connections the waiting writers
@@ -530,7 +582,8 @@ the sibling hyperthread, so not comparable with cloud numbers):
 ## Running locally
 
 Every stage has a compose file with the same CPU pinning (app on CPUs 0–1, Postgres on 2,
-CPU 3 left for the load generator; stage 4 runs two app servers, on ports 18081 and 18082):
+CPU 3 left for the load generator; stage 4 runs two app servers, on ports 18081 and 18082, and stage 6 is tested with
+`chat-load` instead of `bench/step.sh`, see its compose file):
 
 ```bash
 cd stages/02-read-cache && docker compose up --build -d && cd -   # or 00-single-node (--profile postgres|sqlite), 01-batched-writes, 03-async-orders

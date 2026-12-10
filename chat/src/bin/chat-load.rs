@@ -107,7 +107,8 @@ async fn step(users: &[mpsc::UnboundedSender<u64>], url: &str, rate: u64, secs: 
     let (start, total) = (now_us(), rate * secs);
     let (mut sent, mut rng) = (0u64, 0x2545_F491_4F6C_DD1Du64 ^ start);
     while sent < total {
-        let due = ((now_us() - start) * rate / 1_000_000).min(total);
+        // Message 0 is due at once, message n after n / rate seconds.
+        let due = ((now_us() - start) * rate / 1_000_000 + 1).min(total);
         while sent < due {
             rng ^= rng << 13;
             rng ^= rng >> 7;
